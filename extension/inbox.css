@@ -52,7 +52,8 @@ body {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -181,7 +182,8 @@ button {
   font-weight: 600;
 }
 
-.settings input {
+.settings input,
+.settings textarea {
   width: 100%;
   padding: 6px 8px;
   border: 1px solid var(--border);
@@ -194,6 +196,63 @@ button {
   margin: 0;
   font-size: 12px;
   color: var(--muted);
+}
+
+.compose {
+  width: min(560px, calc(100% - 32px));
+}
+
+.compose textarea {
+  resize: vertical;
+}
+
+.compose-open,
+.goto-open {
+  margin: 0 14px 6px;
+  padding: 7px 14px;
+  font-weight: 600;
+}
+
+.goto-open {
+  margin-bottom: 10px;
+}
+
+#goto > * + * {
+  margin-top: 8px;
+}
+
+.options {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.option {
+  padding: 6px 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.option:hover {
+  background: var(--hover);
+}
+
+.option[aria-selected="true"] {
+  background: var(--selected);
+}
+
+.compose-hint {
+  margin-right: auto;
+  align-self: center;
+}
+
+.compose-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--error-bg);
+  color: var(--error-text);
 }
 
 .settings-actions {
@@ -227,7 +286,7 @@ button {
 
 main {
   flex: 1;
-  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
   margin: 0 16px 16px 0;
   border: 1px solid var(--border);
@@ -445,6 +504,51 @@ main {
   max-width: 80ch;
 }
 
+.attachments {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.attachment {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+a.attachment {
+  color: var(--accent);
+}
+
+.thread-link {
+  margin-top: 6px;
+  color: var(--accent);
+}
+
+.reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.reactions .chip {
+  margin-right: 0;
+}
+
+.approvals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.approve {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .msg.root {
   padding-bottom: 10px;
   border-bottom: 1px dashed var(--border);
@@ -460,7 +564,137 @@ main {
   font-weight: 600;
 }
 
+.narrow-only {
+  display: none;
+}
+
+/* The list sits above the reading pane. */
+.work {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.reading main {
+  flex: 2 1 0;
+  margin-bottom: 8px;
+}
+
+.pane {
+  flex: 3 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0 16px 16px 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.pane[hidden] {
+  display: none;
+}
+
+.pane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pane-title {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin: 0;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pane-title .chip {
+  font-weight: 400;
+}
+
+.pane-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  padding: 12px 16px;
+}
+
+.pane-earlier {
+  display: block;
+  margin: 0 auto 12px;
+}
+
+.pane-earlier[hidden] {
+  display: none;
+}
+
+.pane-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pane .msg.root {
+  color: inherit;
+}
+
+.msg.target {
+  padding-left: 10px;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.reply {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.reply textarea {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  max-height: 40vh;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  resize: vertical;
+}
+
+.reply textarea:read-only,
+.reply .btn[disabled] {
+  opacity: 0.6;
+}
+
+.reply-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.reply-actions .hint {
+  flex: 1 1 auto;
+}
+
 .toast {
+  z-index: 20;
   position: fixed;
   left: 50%;
   bottom: 24px;
@@ -472,7 +706,26 @@ main {
   color: var(--bg);
 }
 
+/* Clear of the reply box. */
+.reading ~ .toast {
+  bottom: 190px;
+}
+
 @media (max-width: 760px) {
+  .reading .side,
+  .reading main,
+  .wide-only {
+    display: none;
+  }
+
+  .narrow-only {
+    display: inline;
+  }
+
+  .pane {
+    margin: 12px 16px 16px;
+  }
+
   .layout {
     flex-direction: column;
   }
@@ -480,6 +733,8 @@ main {
   .side {
     flex: none;
     flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
     padding: 8px 16px;
   }
 
@@ -490,6 +745,11 @@ main {
 
   .keys {
     display: none;
+  }
+
+  .compose-open,
+  .goto-open {
+    margin: 0;
   }
 
   main {

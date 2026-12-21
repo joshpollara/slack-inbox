@@ -6,5 +6,8 @@
   "action": { "default_title": "Open Slack Inbox" },
   "background": { "service_worker": "bg.js" },
   "host_permissions": ["https://*.slack.com/*"],
+  "content_scripts": [
+    { "matches": ["https://github.com/*/pull/*"], "js": ["github.js"], "run_at": "document_start" }
+  ],
   "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
 }

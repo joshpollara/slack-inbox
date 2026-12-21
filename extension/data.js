@@ -1,12 +1,18 @@
-import { HISTORY_LIMIT } from "./config.js";
+import { HISTORY_LIMIT, PANE_CONTEXT, PANE_MAX_PAGES, PANE_PAGE, THREAD_MAX_PAGES, THREAD_PAGE } from "./config.js";
 import { mapLimit } from "./slack.js";
+import { escapeText, plain } from "./text.js";
 
 const SKIP_SUBTYPES = new Set(["channel_join", "channel_leave", "group_join", "group_leave"]);
 const USER_REF = /<@([UW][A-Z0-9]+)/g;
 const SAVED_PAGES = 5;
 const MUTED_TTL_MS = 10 * 60_000;
+const DIRECTORY_TTL_MS = 10 * 60_000;
+const DIRECTORY_PAGES = 20;
 
-const newer = (a, b) => Number(a) > Number(b);
+export const newer = (a, b) => Number(a) > Number(b);
+const byTime = (a, b) => Number(a.ts) - Number(b.ts);
+
+const groupLabel = (name) => (name || "").replace(/^mpdm-/, "").replace(/-\d+$/, "").split("--").join(", ");
 
 function messageText(m) {
   if (m.text) return m.text;
@@ -14,6 +20,56 @@ function messageText(m) {
   if (attachment) return attachment.fallback || attachment.title || attachment.text || "";
   if (m.files?.length) return m.files.map((f) => `File: ${f.title || f.name}`).join("\n");
   return "";
+}
+
+const webUrl = (url) => (/^https?:\/\//.test(url || "") ? url : null);
+
+function fileLink(f) {
+  const href = webUrl(f.url_private) || webUrl(f.permalink);
+  const name = plain(f.title || f.name);
+  // Slack keeps an entry without a URL for a deleted file or one past the plan's limit.
+  return { label: href ? name || "File" : `${name || "File"} (unavailable)`, href };
+}
+
+function attachmentLink(a, text) {
+  const href = webUrl(a.title_link) || webUrl(a.from_url);
+  // A link preview repeats a URL that the message text already links to.
+  const urls = [a.title_link, a.from_url, a.original_url].filter(Boolean);
+  if (!href || urls.some((url) => text.includes(escapeText(url)) || text.includes(url))) return null;
+  const source = a.author_name ? `Message from ${plain(a.author_name)}` : plain(a.service_name);
+  return { label: plain(a.title) || source || href, href };
+}
+
+function messageLinks(m) {
+  const attachments = m.attachments || [];
+  return [
+    ...(m.files || []).map(fileLink),
+    ...attachments.map((a) => attachmentLink(a, m.text || "")).filter(Boolean),
+    ...attachments.flatMap((a) => a.files || []).map(fileLink),
+  ];
+}
+
+const APPROVAL_EMOJI = ":approval-please:";
+const PR_URL = /https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/(\d+)/g;
+
+// Pull requests a message asks to approve. github.js acts on the fragment.
+function approvals(m) {
+  const texts = (m.attachments || []).flatMap((a) => [a.pretext, a.title, a.title_link, a.from_url, a.text]);
+  const all = [m.text, ...texts].filter(Boolean).join("\n");
+  if (!all.includes(APPROVAL_EMOJI)) return [];
+  const found = new Map();
+  for (const [url, owner, repo, number] of all.matchAll(PR_URL)) {
+    found.set(url.toLowerCase(), { label: `${owner}/${repo}#${number}`, href: `${url}/files#slack-inbox-review` });
+  }
+  return [...found.values()];
+}
+
+// The text above the links. Unlike messageText it does not repeat a name the links show.
+function messageBody(m, links) {
+  if (m.text || links.length === 0) return messageText(m);
+  const attachment = (m.attachments || [])[0];
+  if (!attachment) return "";
+  return attachment.text || (attachment.fallback !== attachment.title && attachment.fallback) || "";
 }
 
 export function createStore(client) {
@@ -26,15 +82,17 @@ export function createStore(client) {
   let selfPromise;
   let muted = new Set();
   let mutedAt = 0;
+  let directoryItems = null;
+  let directoryAt = 0;
 
   function loadNames() {
     try {
       const stored = JSON.parse(localStorage.getItem(cacheKey));
-      if (stored?.day === today) return stored;
+      if (stored?.day === today) return { bots: {}, ...stored };
     } catch {
       // Unreadable cache is rebuilt.
     }
-    return { day: today, users: {}, convs: {} };
+    return { day: today, users: {}, bots: {}, convs: {} };
   }
 
   function saveNames() {
@@ -77,6 +135,23 @@ export function createStore(client) {
     );
   }
 
+  // Some integrations send only a bot ID.
+  function botName(id) {
+    if (names.bots[id]) return Promise.resolve(names.bots[id]);
+    return once(`b:${id}`, () =>
+      client
+        .api("bots.info", { bot: id })
+        .then((d) => {
+          const name = d.bot?.name;
+          if (!name) return "App";
+          names.bots[id] = name;
+          saveNames();
+          return name;
+        })
+        .catch(() => "App"),
+    );
+  }
+
   function convInfo(id) {
     if (names.convs[id]) return Promise.resolve(names.convs[id]);
     return once(`c:${id}`, async () => {
@@ -86,8 +161,7 @@ export function createStore(client) {
         if (c.is_im) {
           info = { kind: "dm", label: "Direct message", person: await userName(c.user) };
         } else if (c.is_mpim) {
-          const members = (c.name || "").replace(/^mpdm-/, "").replace(/-\d+$/, "").split("--");
-          info = { kind: "group", label: members.join(", ") };
+          info = { kind: "group", label: groupLabel(c.name) };
         } else {
           info = { kind: "channel", label: `#${c.name || id}` };
         }
@@ -104,7 +178,8 @@ export function createStore(client) {
   async function author(m) {
     if (m.username) return m.username;
     if (m.user) return userName(m.user);
-    return m.bot_profile?.name || "Unknown";
+    if (m.bot_profile?.name) return m.bot_profile.name;
+    return m.bot_id ? botName(m.bot_id) : "Unknown";
   }
 
   async function normalize(raw) {
@@ -114,12 +189,21 @@ export function createStore(client) {
     }
     await mapLimit([...mentioned], 4, userName);
     return Promise.all(
-      raw.map(async (m) => ({
-        ts: m.ts,
-        thread_ts: m.thread_ts,
-        name: await author(m),
-        text: messageText(m),
-      })),
+      raw.map(async (m) => {
+        const links = messageLinks(m);
+        return {
+          ts: m.ts,
+          thread_ts: m.thread_ts,
+          user: m.user,
+          name: await author(m),
+          text: messageText(m),
+          body: messageBody(m, links),
+          links,
+          approvals: approvals(m),
+          replies: m.reply_count || 0,
+          reactions: (m.reactions || []).map((r) => ({ name: r.name, count: r.count || r.users?.length || 1 })),
+        };
+      }),
     );
   }
 
@@ -161,7 +245,8 @@ export function createStore(client) {
       const fetched = (await client.api("conversations.history", { channel: c.id, limit: String(HISTORY_LIMIT) })).messages || [];
       const fresh = fetched.filter((m) => newer(m.ts, lastRead));
       more = fetched.length === HISTORY_LIMIT && fresh.length === fetched.length;
-      unread = fresh.filter((m) => !SKIP_SUBTYPES.has(m.subtype)).sort((a, b) => Number(a.ts) - Number(b.ts));
+      const me = (await self()).user;
+      unread = fresh.filter((m) => !SKIP_SUBTYPES.has(m.subtype) && m.user !== me).sort(byTime);
     }
     if (unread.length > 0) {
       const messages = await normalize(unread);
@@ -178,6 +263,7 @@ export function createStore(client) {
         mention: info.kind === "channel" && c.mention_count > 0,
         time: latest.ts,
         markTs: c.latest && newer(c.latest, latest.ts) ? c.latest : latest.ts,
+        lastRead: c.last_read || "0",
         messages,
       };
     }
@@ -186,6 +272,7 @@ export function createStore(client) {
   }
 
   async function threadRows() {
+    const me = (await self()).user;
     const view = await client.api("subscriptions.thread.getView", {
       limit: "25",
       fetch_threads_state: "true",
@@ -198,8 +285,8 @@ export function createStore(client) {
       if (unread.length === 0 && root.last_read) {
         unread = (t.latest_replies || []).filter((m) => newer(m.ts, root.last_read));
       }
+      unread = unread.filter((m) => m.user !== me).sort(byTime);
       if (unread.length === 0) return null;
-      unread = [...unread].sort((a, b) => Number(a.ts) - Number(b.ts));
       const [info, messages, [rootMessage]] = await Promise.all([
         convInfo(root.channel),
         normalize(unread),
@@ -210,6 +297,7 @@ export function createStore(client) {
       return {
         key: `t:${root.channel}:${threadTs}`,
         kind: "thread",
+        conv: info,
         channel: root.channel,
         thread_ts: threadTs,
         label: info.kind === "dm" ? info.person : info.label,
@@ -307,11 +395,12 @@ export function createStore(client) {
       return {
         key: `s:${item.item_id}:${item.ts}`,
         kind: "saved",
+        conv: info,
         channel: item.item_id,
         ts: item.ts,
         thread_ts: inThread ? message.thread_ts : undefined,
         label: info.label,
-        who: message?.name || (info.kind === "dm" ? info.person : "Unknown"),
+        who: message?.name || (info.kind === "dm" ? info.person : ""),
         snippet: message?.text ?? "Message unavailable.",
         count: 1,
         more: false,
@@ -325,16 +414,129 @@ export function createStore(client) {
     return { rows, warnings: [] };
   }
 
-  async function markRead(row) {
+  // Pages go back in time from `latest`. `oldest` is not sent: `latest` alone is enough to page.
+  async function historyPage(channel, latest, inclusive = false) {
+    const data = await client.api("conversations.history", {
+      channel,
+      limit: String(PANE_PAGE),
+      ...(latest && { latest }),
+      ...(inclusive && { inclusive: "true" }),
+    });
+    const raw = [...(data.messages || [])].sort(byTime);
+    return { raw, more: Boolean(data.has_more) && raw.length > 0 };
+  }
+
+  const shown = (raw) => normalize(raw.filter((m) => !SKIP_SUBTYPES.has(m.subtype)));
+
+  async function threadContext(row) {
+    const found = new Map();
+    let cursor = "";
+    for (let page = 0; page < THREAD_MAX_PAGES; page += 1) {
+      const data = await client.api("conversations.replies", {
+        channel: row.channel,
+        ts: row.thread_ts,
+        limit: String(THREAD_PAGE),
+        ...(cursor && { cursor }),
+      });
+      for (const m of data.messages || []) found.set(m.ts, m);
+      cursor = data.response_metadata?.next_cursor || "";
+      if (!cursor) break;
+    }
+    const messages = await shown([...found.values()].sort(byTime));
+    return { messages, oldest: row.thread_ts, more: false, truncated: Boolean(cursor) };
+  }
+
+  // Messages for the reading pane, oldest first. `oldest` is where loadEarlier continues.
+  async function loadContext(row) {
+    if (row.thread_ts) return threadContext(row);
+    const saved = row.kind === "saved";
+    let raw = [];
+    let more = true;
+    for (let page = 0; more && page < PANE_MAX_PAGES; page += 1) {
+      const next = await historyPage(row.channel, raw[0]?.ts || (saved ? row.ts : ""), saved && page === 0);
+      raw = [...next.raw, ...raw];
+      more = next.more;
+      if (saved || raw.filter((m) => !newer(m.ts, row.lastRead)).length >= PANE_CONTEXT) break;
+    }
+    return { messages: await shown(raw), oldest: raw[0]?.ts, more };
+  }
+
+  async function loadEarlier(row, before) {
+    const { raw, more } = await historyPage(row.channel, before);
+    return { messages: await shown(raw), oldest: raw[0]?.ts || before, more };
+  }
+
+  // Once Slack accepts the message nothing here may throw, or a retry would post it twice.
+  async function send(row, text) {
+    const data = await client.api("chat.postMessage", {
+      channel: row.channel,
+      text: escapeText(text),
+      mrkdwn: "false",
+      ...(row.thread_ts && { thread_ts: row.thread_ts }),
+    });
+    const me = await self().catch(() => ({}));
+    const raw = { user: me.user, text: escapeText(text), ...data.message, ts: data.ts || data.message?.ts };
+    return (await normalize([raw]))[0];
+  }
+
+  async function listAll(method, field, args) {
+    const items = [];
+    let cursor = "";
+    for (let page = 0; page < DIRECTORY_PAGES; page += 1) {
+      const data = await client.api(method, { ...args, ...(cursor && { cursor }) });
+      items.push(...(data[field] || []));
+      cursor = data.response_metadata?.next_cursor || "";
+      if (!cursor) break;
+    }
+    return items;
+  }
+
+  // Everyone, and the channels and group messages this account is in. `error` is set when either list failed.
+  function directory() {
+    if (directoryItems && Date.now() - directoryAt < DIRECTORY_TTL_MS) return Promise.resolve({ items: directoryItems, error: null });
+    return once("directory", async () => {
+      const [users, convs] = await Promise.allSettled([
+        listAll("users.list", "members", { limit: "1000" }),
+        listAll("users.conversations", "channels", { types: "public_channel,private_channel,mpim", exclude_archived: "true", limit: "999" }),
+      ]);
+      const items = [];
+      for (const u of users.value || []) {
+        if (u.deleted || u.is_bot) continue;
+        const real = u.real_name || u.profile?.real_name || "";
+        const label = u.profile?.display_name || real || u.name || u.id;
+        items.push({ kind: "dm", user: u.id, label, detail: real === label ? "" : real, handle: u.name || "" });
+      }
+      for (const c of convs.value || []) {
+        items.push({ kind: c.is_mpim ? "group" : "channel", channel: c.id, label: c.is_mpim ? groupLabel(c.name) : `#${c.name}`, detail: "", handle: "" });
+      }
+      const error = users.reason || convs.reason || null;
+      if (!error) {
+        directoryItems = items;
+        directoryAt = Date.now();
+      }
+      return { items, error };
+    });
+  }
+
+  // A person has a channel only once the direct message is open. Opening it sends nothing.
+  async function channelOf(item) {
+    return item.channel || (await client.api("conversations.open", { users: item.user })).channel.id;
+  }
+
+  async function sendNew(item, text) {
+    return send({ channel: await channelOf(item) }, text);
+  }
+
+  async function markRead(row, ts = row.markTs) {
     if (row.kind === "thread") {
       await client.api("subscriptions.thread.mark", {
         channel: row.channel,
         thread_ts: row.thread_ts,
-        ts: row.markTs,
+        ts,
         read: "1",
       });
     } else {
-      await client.api("conversations.mark", { channel: row.channel, ts: row.markTs });
+      await client.api("conversations.mark", { channel: row.channel, ts });
       convRows.delete(row.channel);
     }
   }
@@ -351,5 +553,5 @@ export function createStore(client) {
 
   const knownUser = (id) => names.users[id];
 
-  return { self, loadInbox, loadSaved, markRead, completeSaved, knownUser };
+  return { self, loadInbox, loadSaved, loadContext, loadEarlier, send, directory, channelOf, sendNew, markRead, completeSaved, knownUser };
 }

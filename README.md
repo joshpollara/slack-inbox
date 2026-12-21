@@ -38,6 +38,43 @@ After editing files, press the reload button for the extension on
   sets the Slack read marker for the conversation or thread.
 - **Saved**: in-progress items from Later. Complete marks the item completed.
 
+Selecting a row, with a click or `j` and `k`, opens it in the reading pane below
+the list. `Enter` expands the row inside the list instead. A conversation shows
+its unread messages, with earlier messages above them for context. A thread shows
+its root and all replies. A saved item shows the messages up to the saved one, or
+its thread. In a window of 760px or less the pane covers the list.
+
+The reply box posts to the conversation, or to the thread for a thread row. Text
+is sent as plain text, so `*` and `` ` `` are not formatting. **Send** does not
+mark anything read. **Send and mark read** also marks the messages shown in the
+pane, and nothing that arrived unseen. Unsent text is kept per row until the tab
+closes. Your own messages do not count as unread.
+
+A message with replies has a button that opens its thread in the pane. The arrow
+button in a thread shows the conversation it is in, and `Esc` goes back to where
+the thread was opened.
+
+Emoji show by name, such as `:smile:`, in messages and as reactions under them.
+
+Files and link attachments show as links under their message. A file opens in a
+new tab from Slack with your browser session.
+
+A message with `:approval-please:` and a GitHub pull request URL gets an Approve
+link. It opens the pull request in a new tab with GitHub's review popup open and
+Approve selected, and you submit it. A script, `github.js`, does this on
+`github.com` pull request pages. It acts only on tabs opened from these links,
+and never submits. If GitHub changes its page, the link still opens the changed
+files. The inbox row has the link too when it holds one such pull
+request.
+
+Go to conversation opens any person, or any channel or group message you are in,
+in the reading pane, unread or not. Its pane updates with each refresh. Picking a
+person opens the direct message in Slack and sends nothing.
+
+New message sends to one person, or to a channel or existing group message you
+are in. The search covers every workspace in the list. `Esc` closes the dialog
+and keeps the text. Cancel discards it.
+
 Open goes to one message: the first unread message of a conversation, the first
 unread reply of a thread, or the saved message. The Open button opens in the
 browser. Its dropdown offers Browser or Desktop app.
@@ -62,11 +99,18 @@ open Slack the first time.
 |---|---|
 | `j` `k` | Move |
 | `Enter` | Expand |
+| `p` | Open the reading pane |
+| `c` | Reply |
+| `n` | New message |
+| `g` | Go to conversation |
+| `Esc` | Leave the reply box, then close the pane |
 | `o` | Open in browser |
 | `O` | Open in desktop app |
 | `e` | Mark read or complete |
 | `1` `2` | Inbox, Saved |
 | `r` | Refresh |
+
+In a message box, `Enter` sends and `Shift+Enter` adds a line.
 
 The list refreshes every 60 seconds, including while the tab is in the
 background, and again when the tab regains focus. The tab title and the toolbar
@@ -77,8 +121,9 @@ badge show the unread count.
 `client.counts`, `subscriptions.thread.getView`, `subscriptions.thread.mark`,
 `saved.list`, and `saved.update` are web client methods without public
 documentation. `auth.test`, `users.prefs.get`, `users.info`,
-`conversations.info`, `conversations.history`, `conversations.replies`, and
-`conversations.mark` complete the set. The session token is read from
+`conversations.info`, `conversations.history`, `conversations.replies`,
+`conversations.mark`, `conversations.open`, `users.list`, `users.conversations`,
+`bots.info`, and `chat.postMessage` complete the set. The session token is read from
 `/ssb/redirect` on the workspace host.
 
 ## Test

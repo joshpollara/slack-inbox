@@ -35,6 +35,7 @@ const users = {
   [MAIN]: {
     U0ALICE: { profile: { display_name: "Alice" }, real_name: "Alice Example" },
     U0BOB: { profile: { display_name: "" }, real_name: "Bob" },
+    U0ME: { profile: { display_name: "Me" } },
   },
   [COMMUNITY]: { U0CAROL: { profile: { display_name: "Carol" } } },
 };
@@ -144,7 +145,8 @@ function respond(calls, host, method, p) {
   }
 }
 
-async function main() {
+// Opens the inbox page with every Slack request answered by `answer`.
+async function launch(answer) {
   const calls = [];
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "slack-inbox-"));
   const context = await chromium.launchPersistentContext(profile, {
@@ -165,16 +167,27 @@ async function main() {
     const method = url.pathname.replace("/api/", "");
     const p = Object.fromEntries(new URLSearchParams(request.postData() || ""));
     calls.push({ method, p, host: url.host });
-    return route.fulfill({ contentType: "application/json", body: JSON.stringify(respond(calls, url.host, method, p)) });
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify(await answer(calls, url.host, method, p)) });
   });
 
   const worker = context.serviceWorkers()[0] || (await context.waitForEvent("serviceworker"));
   const id = new URL(worker.url()).host;
   const page = await context.newPage();
+  page.setDefaultTimeout(5000);
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(String(e)));
   page.on("console", (m) => m.type() === "error" && pageErrors.push(m.text()));
   await page.goto(`chrome-extension://${id}/inbox.html`);
+  const close = async () => {
+    assert.deepEqual(pageErrors, []);
+    await context.close();
+    fs.rmSync(profile, { recursive: true, force: true });
+  };
+  return { calls, context, worker, page, close };
+}
+
+async function testInbox() {
+  const { calls, context, worker, page, close } = await launch(respond);
 
   // First run: no workspace, Settings opens, nothing is fetched
   await page.waitForSelector("#settings[open]");
@@ -254,11 +267,14 @@ async function main() {
 
   // Expand: rich text, no markup injection
   await c1.locator(".row-head").click();
+  assert.equal(await c1.locator(".msg").count(), 0, "a click opens the pane and does not expand");
+  await page.keyboard.press("Enter");
   assert.equal(await c1.locator(".msg").count(), 2);
   assert.equal(await c1.locator(".msg-text a").getAttribute("href"), "https://example.com/doc");
   assert.equal(await c1.locator(".msg-text .mention").textContent(), "@Bob");
   assert.equal(await c1.locator(".msg-text script").count(), 0);
   await thread.locator(".row-head").click();
+  await page.keyboard.press("Enter");
   assert.equal(await thread.locator(".msg.root .msg-text").textContent(), "root question");
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "inbox-light.png") });
 
@@ -355,13 +371,706 @@ async function main() {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no horizontal scroll at 420px");
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "inbox-narrow-dark.png") });
 
-  assert.deepEqual(pageErrors, []);
-  await context.close();
-  fs.rmSync(profile, { recursive: true, force: true });
-  console.log("ok");
+  await close();
 }
 
-main().catch((error) => {
+// One workspace that keeps state: C1 has 70 read and 3 unread messages, D1 one unread, and one thread is unread.
+function paneBackend() {
+  const at = (n) => `${1790000000 + n}.000100`;
+  const root = at(-5000);
+  const backend = {
+    at,
+    root,
+    posts: [],
+    fail: null,
+    gate: null,
+    channels: {
+      C1: [
+        ...Array.from({ length: 70 }, (_, i) => ({ ts: at(i), user: "U0BOB", text: `old ${i}` })),
+        { ts: at(100), user: "U0ALICE", text: "first unread" },
+        { ts: at(101), user: "U0ALICE", text: "<b>bold</b> &lt;img src=x onerror=alert(1)&gt;" },
+        { ts: at(102), user: "U0BOB", text: "last unread" },
+      ],
+      D1: [{ ts: at(90), user: "U0ALICE", text: "got a minute?" }],
+    },
+    thread: [
+      { ts: root, thread_ts: root, user: "U0BOB", text: "root question" },
+      ...Array.from({ length: 4 }, (_, i) => ({ ts: at(200 + i), thread_ts: root, user: "U0ALICE", text: `reply ${i}` })),
+    ],
+    read: { C1: at(69), D1: NEVER_READ, thread: at(202) },
+  };
+  const unread = (list, read) => list.filter((m) => Number(m.ts) > Number(read));
+  const now = () => Math.max(...[...backend.channels.C1, ...backend.channels.D1, ...backend.thread].map((m) => Number(m.ts)));
+
+  backend.answer = async (calls, host, method, p) => {
+    const count = (id) => {
+      const list = backend.channels[id];
+      return { id, last_read: backend.read[id], latest: list.at(-1).ts, mention_count: 0, has_unreads: unread(list, backend.read[id]).length > 0 };
+    };
+    switch (method) {
+      case "client.counts":
+        return { ok: true, channels: [count("C1")], mpims: [], ims: [count("D1")], threads: { has_unreads: unread(backend.thread, backend.read.thread).length > 0 } };
+      case "subscriptions.thread.getView":
+        return { ok: true, threads: [{ root_msg: { ...backend.thread[0], channel: "C1", last_read: backend.read.thread }, unread_replies: unread(backend.thread, backend.read.thread) }] };
+      case "conversations.history": {
+        if ("oldest" in p) return { ok: false, error: "invalid_ts_oldest" };
+        if (backend.historyError) return { ok: false, error: backend.historyError };
+        const before = (backend.channels[p.channel] || []).filter((m) => !p.latest || Number(m.ts) < Number(p.latest) || (p.inclusive && m.ts === p.latest));
+        const messages = before.slice(-Number(p.limit)).reverse();
+        return { ok: true, messages, has_more: before.length > messages.length };
+      }
+      case "conversations.replies": {
+        if (p.ts !== root) return respond(calls, host, method, p);
+        // Two pages, to prove the pane follows the cursor.
+        const second = p.cursor === "page2";
+        return { ok: true, messages: second ? backend.thread.slice(3) : backend.thread.slice(0, 3), has_more: !second, response_metadata: { next_cursor: second ? "" : "page2" } };
+      }
+      case "chat.postMessage": {
+        backend.posts.push(p);
+        if (backend.gate) await backend.gate;
+        if (backend.fail) return { ok: false, error: backend.fail };
+        const ts = `${Math.floor(now()) + 10}.000100`;
+        const message = { ts, user: "U0ME", text: p.text, ...(p.thread_ts && { thread_ts: p.thread_ts }) };
+        (p.thread_ts ? backend.thread : backend.channels[p.channel]).push(message);
+        return { ok: true, channel: p.channel, ts, message };
+      }
+      case "conversations.mark":
+        backend.read[p.channel] = p.ts;
+        return { ok: true };
+      case "subscriptions.thread.mark":
+        backend.read.thread = p.ts;
+        return { ok: true };
+      default:
+        return respond(calls, host, method, p);
+    }
+  };
+  return backend;
+}
+
+async function testPane() {
+  const backend = paneBackend();
+  const { at, root, posts } = backend;
+  const { calls, page, close } = await launch(backend.answer);
+  const shot = (name) => SHOTS && page.screenshot({ path: path.join(SHOTS, name) });
+  const text = (selector) => page.locator(selector).textContent();
+  const visible = (selector) => page.locator(selector).isVisible();
+  const until = (fn, arg) => page.waitForFunction(fn, arg, { timeout: 5000 });
+  const paneTexts = () => page.locator("#pane-messages .msg-text").allTextContents();
+  const hasMessage = (want) => until((w) => [...document.querySelectorAll("#pane-messages .msg-text")].some((el) => el.textContent === w), want);
+  const settled = () => until(() => document.getElementById("pane-status").hidden && !document.getElementById("pane").hidden);
+  const selected = () => page.locator("#list .row.sel").getAttribute("data-key");
+  const refreshed = async () => {
+    await page.click("#refresh");
+    await until(() => !document.getElementById("refresh").disabled);
+  };
+  const last = (method) => calls.filter((c) => c.method === method).at(-1)?.p;
+  const threadKey = `acme/t:C1:${root}`;
+
+  await page.fill("#ws", "acme");
+  await page.press("#ws", "Enter");
+  await until(() => document.querySelectorAll("#list .row").length === 3);
+  assert.equal(await visible("#pane"), false);
+
+  // p opens the pane on the first row. Thread: root, full thread over two pages, positioned at the unread reply
+  await page.keyboard.press("p");
+  assert.equal(await visible("#pane"), true);
+  assert.equal(await selected(), threadKey);
+  await settled();
+  assert.deepEqual(await paneTexts(), ["root question", "reply 0", "reply 1", "reply 2", "reply 3"]);
+  assert.equal(await page.locator("#pane-messages .first-unread .msg-text").textContent(), "reply 3");
+  assert.equal(await text("#pane-title"), "acmeThread#engineering");
+  assert.deepEqual(await page.locator("#pane-actions .act").allTextContents(), ["Open", "Mark read"]);
+  assert.equal(await visible("#pane-earlier"), false);
+  const listBox = await page.locator("main").boundingBox();
+  const paneBox = await page.locator("#pane").boundingBox();
+  assert.ok(listBox.y + listBox.height <= paneBox.y, "the pane is below the list");
+  assert.equal(listBox.width, paneBox.width);
+  await shot("pane-thread-light.png");
+
+  // The arrow button shows the conversation a thread row belongs to
+  assert.equal(await text("#pane-conv"), "\u2190 #engineering");
+  await page.click("#pane-conv");
+  assert.equal(await selected(), "acme/c:C1");
+  await page.keyboard.press("k");
+  assert.equal(await selected(), threadKey);
+
+  // j moves the pane to the conversation: context, first unread, no markup injection
+  await page.keyboard.press("j");
+  assert.equal(await selected(), "acme/c:C1");
+  await hasMessage("old 69");
+  let texts = await paneTexts();
+  assert.equal(texts.length, 50);
+  assert.equal(texts[0], "old 23");
+  assert.equal(await page.locator("#pane-messages .first-unread .msg-text").textContent(), "first unread");
+  assert.ok(texts.includes("<b>bold</b> <img src=x onerror=alert(1)>"));
+  assert.equal(await page.locator("#pane-messages img, #pane-messages b").count(), 0);
+  const inView = (selector) =>
+    page.evaluate((s) => {
+      const box = document.querySelector(s).getBoundingClientRect();
+      const outer = document.getElementById("pane-scroll").getBoundingClientRect();
+      return box.top >= outer.top && box.bottom <= outer.bottom;
+    }, selector);
+  assert.equal(await inView("#pane-messages .first-unread"), true, "the pane opens at the first unread message");
+  await shot("pane-channel-light.png");
+
+  // Earlier messages load above and the view holds its place
+  assert.equal(await text("#pane-earlier"), "Load earlier messages");
+  const top = () => page.evaluate(() => document.querySelector(".first-unread").getBoundingClientRect().top - document.getElementById("pane-scroll").getBoundingClientRect().top);
+  await page.evaluate(() => (document.getElementById("pane-scroll").scrollTop = 0));
+  const before = await top();
+  await page.evaluate(() => document.getElementById("pane-earlier").click());
+  await hasMessage("old 0");
+  texts = await paneTexts();
+  assert.equal(texts.length, 73);
+  assert.equal(new Set(texts).size, 73, "no message is repeated");
+  assert.equal(last("conversations.history").latest, at(23));
+  assert.equal(await visible("#pane-earlier"), false);
+  // The button above the messages is gone, so allow its height.
+  assert.ok(Math.abs((await top()) - before) < 50, "the view does not jump");
+
+  // Enter still expands inline
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator('[data-key="acme/c:C1"] .row-body .msg').count(), 3);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".row-body").count(), 0);
+
+  // c focuses the reply box, shortcuts are ignored there, Shift+Enter adds a line
+  await page.keyboard.press("c");
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  assert.equal(await focused(), "reply-text");
+  assert.equal(await page.getAttribute("#reply-text", "placeholder"), "Message #engineering");
+  await page.keyboard.type("jkeop12rc <!channel> & *x*");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("  second line");
+  const draft = "jkeop12rc <!channel> & *x*\n  second line";
+  assert.equal(await page.inputValue("#reply-text"), draft);
+  assert.equal(await selected(), "acme/c:C1");
+  assert.equal(posts.length, 0);
+
+  // Esc leaves the box first, then closes the pane. The draft survives closing and moving
+  await page.keyboard.press("Escape");
+  assert.notEqual(await focused(), "reply-text");
+  assert.equal(await visible("#pane"), true);
+  await page.keyboard.press("Escape");
+  assert.equal(await visible("#pane"), false);
+  await page.keyboard.press("p");
+  assert.equal(await visible("#pane"), true);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("j");
+  assert.equal(await visible("#pane"), true, "moving the selection opens the pane");
+  assert.equal(await selected(), "acme/c:D1");
+  assert.equal(await page.inputValue("#reply-text"), "");
+  assert.equal(await text("#pane-title"), "acmeDirect message with Alice");
+  await page.keyboard.press("k");
+  assert.equal(await page.inputValue("#reply-text"), draft);
+
+  // A failed send keeps the text and reports the Slack error
+  backend.fail = "restricted_action";
+  await page.keyboard.press("c");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#toast:not([hidden])");
+  assert.equal(await text("#toast"), "acme.slack.com returned restricted_action for chat.postMessage.");
+  assert.equal(await page.inputValue("#reply-text"), draft);
+  assert.equal(await focused(), "reply-text");
+  assert.equal(posts.length, 1);
+  const toastBox = await page.locator("#toast").boundingBox();
+  assert.ok(toastBox.y + toastBox.height <= (await page.locator("#reply").boundingBox()).y, "the toast does not cover the reply box");
+  await shot("pane-send-failed-light.png");
+  backend.fail = null;
+
+  // A second Enter during a send does not post twice. Channel reply: no thread_ts, only markup characters escaped
+  let release;
+  backend.gate = new Promise((resolve) => (release = resolve));
+  await page.keyboard.press("Enter");
+  await until(() => document.getElementById("reply-send").textContent === "Sending");
+  await page.keyboard.press("Enter");
+  release();
+  backend.gate = null;
+  await hasMessage(draft);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1], {
+    channel: "C1",
+    text: "jkeop12rc &lt;!channel&gt; &amp; *x*\n  second line",
+    mrkdwn: "false",
+    token: TOKENS[MAIN],
+  });
+  assert.equal(await page.inputValue("#reply-text"), "");
+  assert.equal(await page.locator("#pane-messages .msg").last().locator(".msg-name").textContent(), "Me");
+  await shot("pane-sent-light.png");
+
+  // A plain Send marks nothing and leaves the row as it was, also after a refresh
+  await refreshed();
+  assert.equal(last("conversations.mark"), undefined);
+  const c1 = page.locator('[data-key="acme/c:C1"]');
+  assert.equal(await c1.locator(".who").textContent(), "Bob, Alice");
+  assert.equal(await c1.locator(".count").textContent(), "3");
+  assert.equal((await paneTexts()).filter((t) => t === draft).length, 1);
+
+  // A refresh brings new messages into the open pane and keeps the draft and focus
+  await page.fill("#reply-text", "half written");
+  backend.channels.C1.push({ ts: at(400), user: "U0BOB", text: "new while open" });
+  await page.evaluate(() => document.getElementById("refresh").click());
+  await hasMessage("new while open");
+  assert.equal(await page.inputValue("#reply-text"), "half written");
+  assert.equal(await focused(), "reply-text");
+
+  // Send and mark read does not mark a message that arrived unseen
+  backend.channels.C1.push({ ts: at(401), user: "U0ALICE", text: "arrived unseen" });
+  await page.click("#reply-done");
+  await until(() => document.querySelector('[data-key="acme/c:C1"] .snippet')?.textContent.includes("arrived unseen"));
+  assert.deepEqual(last("conversations.mark"), { channel: "C1", ts: at(400), token: TOKENS[MAIN] });
+
+  // Thread reply goes to the thread. Send and mark read removes the row for good
+  await page.locator(`[data-key="${threadKey}"] .row-head`).click();
+  await settled();
+  assert.equal(await page.getAttribute("#reply-text", "placeholder"), "Reply in thread in #engineering");
+  await page.fill("#reply-text", "in the thread");
+  assert.equal(await text("#reply-done"), "Send and mark read");
+  await page.click("#reply-done");
+  await page.locator(`[data-key="${threadKey}"]`).waitFor({ state: "detached" });
+  assert.deepEqual(posts.at(-1), { channel: "C1", text: "in the thread", mrkdwn: "false", thread_ts: root, token: TOKENS[MAIN] });
+  await until(() => !document.querySelector(".row.sel")?.dataset.key.includes("/t:"));
+  for (let i = 0; i < 50 && backend.read.thread !== backend.thread.at(-1).ts; i += 1) await page.waitForTimeout(20);
+  assert.equal(last("subscriptions.thread.mark").ts, backend.thread.at(-1).ts);
+  await refreshed();
+  assert.equal(await page.locator(`[data-key="${threadKey}"]`).count(), 0);
+
+  // A row read elsewhere leaves the list, and the pane keeps it while a reply is being written
+  await page.locator('[data-key="acme/c:D1"] .row-head').click();
+  await settled();
+  await page.fill("#reply-text", "still writing");
+  backend.read.D1 = at(90);
+  await refreshed();
+  assert.equal(await page.locator('[data-key="acme/c:D1"]').count(), 0);
+  assert.equal(await text("#pane-title"), "acmeDirect message with Alice");
+  assert.equal(await page.inputValue("#reply-text"), "still writing");
+
+  // Saved: the message with context. A saved thread reply answers in its thread
+  await page.click('.nav-item[data-view="saved"]');
+  assert.equal(await visible("#pane"), false);
+  await page.keyboard.press("j");
+  await page.keyboard.press("j");
+  await settled();
+  assert.equal(await selected(), `acme/s:C9:${T.savedReply}`);
+  assert.equal(await text("#reply-done"), "Send and complete");
+  assert.equal(await page.locator("#pane-messages .msg.target .msg-text").textContent(), "saved thread reply");
+  await page.fill("#reply-text", "answer");
+  await page.click("#reply-send");
+  await hasMessage("answer");
+  assert.equal(posts.at(-1).thread_ts, T.savedParent);
+
+  // Context that fails to load reports why and can be retried
+  backend.historyError = "ratelimited_test";
+  backend.channels.C1.push({ ts: at(900), user: "U0BOB", text: "after the error" });
+  await page.click('.nav-item[data-view="inbox"]');
+  await page.locator('[data-key="acme/c:C1"] .row-head').click();
+  await until(() => document.getElementById("pane-status").textContent.includes("ratelimited_test"));
+  assert.equal(await text("#pane-earlier"), "Try again");
+  assert.match(await text("#toast"), /ratelimited_test/);
+  backend.historyError = null;
+  await page.click("#pane-earlier");
+  await hasMessage("after the error");
+  assert.equal(await visible("#pane-status"), false);
+  assert.equal(await inView("#pane-messages .first-unread"), true);
+
+  // Middle and narrow widths
+  await page.emulateMedia({ colorScheme: "dark" });
+  await shot("pane-channel-dark.png");
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+  await page.setViewportSize({ width: 800, height: 700 });
+  assert.equal(await fits(), true);
+  assert.equal(await visible("#list"), true);
+  await shot("pane-800-dark.png");
+  await page.setViewportSize({ width: 420, height: 760 });
+  assert.equal(await fits(), true);
+  assert.equal(await visible("#list"), false);
+  assert.ok((await page.locator("#pane").boundingBox()).width > 380);
+  await shot("pane-narrow-dark.png");
+  await page.getByRole("button", { name: "Back to list" }).click();
+  assert.equal(await visible("#pane"), false);
+  assert.equal(await visible("#list"), true);
+
+  // A click opens the pane without a keyboard
+  await page.locator('[data-key="acme/c:C1"] .row-head').click();
+  assert.equal(await visible("#pane"), true);
+  assert.equal(await page.locator(".row-body").count(), 0);
+
+  assert.ok(calls.every((c) => c.host === MAIN));
+  await close();
+}
+
+async function testCompose() {
+  const posts = [];
+  let fail = null;
+  let listError = null;
+  let openError = null;
+  let threadMessages = [];
+  const person = (id, name, display, real, extra) => ({ id, name, real_name: real, profile: { display_name: display }, ...extra });
+  const { calls, page, close } = await launch((log, host, method, p) => {
+    const main = host === MAIN;
+    if (method === "conversations.history" && !main) {
+      return { ok: true, messages: [{ ts: T.help, user: "U0CAROL", text: ":approval-please: https://github.com/acme/api/pull/21" }], has_more: false };
+    }
+    switch (method) {
+      case "users.list":
+        if (listError && !main) return { ok: false, error: listError };
+        if (!main) return { ok: true, members: [person("U0CAROL", "carol", "Carol", "Carol Example")] };
+        if (p.cursor) return { ok: true, members: [person("U0ENG", "engel", "Engel", "Engel Example")], response_metadata: { next_cursor: "" } };
+        return {
+          ok: true,
+          members: [
+            person("U0ALICE", "alice", "Alice", "Alice Example"),
+            person("U0GONE", "engone", "Engone", "", { deleted: true }),
+            person("U0BOT", "engbot", "Engbot", "", { is_bot: true }),
+          ],
+          response_metadata: { next_cursor: "more" },
+        };
+      case "users.conversations":
+        if (!main) return { ok: true, channels: [{ id: "C1", name: "help" }] };
+        return { ok: true, channels: [{ id: "C1", name: "engineering" }, { id: "G1", name: "mpdm-alice--bob-1", is_mpim: true }] };
+      case "saved.list":
+        return { ok: true, saved_items: main ? [{ item_type: "message", item_id: "C9", ts: "1787000000.000100", state: "in_progress", date_created: 1787000500 }] : [] };
+      case "conversations.replies":
+        if (p.ts !== threadMessages[0]?.ts) return respond(log, host, method, p);
+        return { ok: true, messages: threadMessages };
+      case "bots.info":
+        return p.bot === "B0CI" ? { ok: true, bot: { id: "B0CI", name: "CI Bot" } } : { ok: false, error: "bot_not_found" };
+      case "conversations.open":
+        if (openError) return { ok: false, error: openError };
+        return { ok: true, channel: { id: `D-${p.users}` } };
+      case "chat.postMessage":
+        posts.push({ host, ...p });
+        if (fail) return { ok: false, error: fail };
+        return { ok: true, ts: "1790000900.000100", message: { ts: "1790000900.000100", user: "U0ME", text: p.text } };
+      default:
+        return respond(log, host, method, p);
+    }
+  });
+  const until = (fn, arg) => page.waitForFunction(fn, arg, { timeout: 5000 });
+  const options = () => page.locator("#compose-options .option .label").allTextContents();
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  const loaded = () => until(() => !["compose-status", "goto-status"].some((id) => document.getElementById(id).textContent.startsWith("Loading")));
+  const isOpen = () => page.locator("#compose").isVisible();
+
+  await page.fill("#ws", "acme, acme-community");
+  await page.press("#ws", "Enter");
+  await until(() => document.querySelectorAll("#list .row").length === 4);
+  assert.ok(!calls.some((c) => c.method === "users.list"), "the directory loads only when needed");
+
+  // n opens the dialog, the search covers people and channels, skips deleted users and bots, and follows pages
+  await page.keyboard.press("n");
+  assert.equal(await focused(), "compose-to");
+  assert.equal(await page.inputValue("#compose-to"), "");
+  await loaded();
+  await page.keyboard.type("eng");
+  assert.deepEqual(await options(), ["#engineering", "Engel"]);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "compose-light.png") });
+
+  // Without a choice nothing is sent
+  await page.fill("#compose-text", "hello");
+  await page.press("#compose-text", "Enter");
+  assert.equal(await page.locator("#compose-error").textContent(), "Choose a person or channel from the list.");
+  assert.equal(posts.length, 0);
+
+  // Channel: arrow keys and Enter choose it. A failed send keeps everything, and Esc keeps the text too
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.locator('.option[aria-selected="true"] .label').textContent(), "Engel");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  assert.equal(await focused(), "compose-text");
+  assert.equal(await page.inputValue("#compose-to"), "#engineering (acme)");
+  await page.fill("#compose-text", "a <b> & *c*");
+  fail = "restricted_action";
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#compose-error:not([hidden])");
+  assert.equal(await page.locator("#compose-error").textContent(), "acme.slack.com returned restricted_action for chat.postMessage.");
+  fail = null;
+  await page.keyboard.press("Escape");
+  assert.equal(await isOpen(), false);
+  await page.keyboard.press("n");
+  assert.equal(await page.inputValue("#compose-text"), "a <b> & *c*");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#toast:not([hidden])");
+  assert.equal(await page.locator("#toast").textContent(), "Sent to #engineering.");
+  assert.equal(await isOpen(), false);
+  assert.deepEqual(posts.at(-1), { host: MAIN, channel: "C1", text: "a &lt;b&gt; &amp; *c*", mrkdwn: "false", token: TOKENS[MAIN] });
+  assert.equal(posts.length, 2);
+  assert.ok(!calls.some((c) => c.method === "conversations.open"));
+
+  // Person in the other workspace: the direct message is opened there, then posted to
+  await page.click("#compose-open");
+  assert.equal(await page.inputValue("#compose-text"), "");
+  await loaded();
+  await page.keyboard.type("carol");
+  await page.locator("#compose-options .option").first().click();
+  await page.keyboard.type("hi");
+  await page.click("#compose-send");
+  await until(() => document.getElementById("toast").textContent === "Sent to Carol.");
+  assert.deepEqual(posts.at(-1), { host: COMMUNITY, channel: "D-U0CAROL", text: "hi", mrkdwn: "false", token: TOKENS[COMMUNITY] });
+  assert.equal(calls.filter((c) => c.method === "users.list").length, 3, "the directory is cached");
+
+  // Editing the recipient drops the choice. Cancel discards the text
+  await page.keyboard.press("n");
+  await loaded();
+  await page.keyboard.type("alice");
+  assert.deepEqual(await options(), ["Alice", "alice, bob"]);
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("x");
+  await page.focus("#compose-to");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Backspace");
+  await page.press("#compose-text", "Enter");
+  assert.equal(posts.length, 3);
+  await page.click("#compose-cancel");
+  await page.keyboard.press("n");
+  assert.equal(await page.inputValue("#compose-text"), "");
+  assert.equal(await page.inputValue("#compose-to"), "");
+  await page.keyboard.press("Escape");
+
+  // g opens a conversation without unread messages in the pane
+  const chat = [{ ts: "1790000010.000100", user: "U0ALICE", text: "older chat :smile:", reactions: [{ name: "smile", users: ["U0ME", "U0BOB"], count: 2 }, { name: "wave::skin-tone-2", users: ["U0BOB"], count: 1 }] }];
+  chat.unshift({
+    ts: "1790000011.000100",
+    user: "U0ALICE",
+    text: "see <https://example.com/a?x=1&amp;y=2>",
+    files: [
+      { id: "F1", name: "q3.pdf", title: "Q3 <b>report</b> &amp; notes", url_private: "https://files.slack.com/files-pri/T0-F1/q3.pdf", permalink: "https://acme.slack.com/files/U/F1/q3.pdf" },
+      { id: "F2", name: "bad.txt", url_private: "javascript:alert(1)" },
+      { id: "F3", mode: "tombstone" },
+    ],
+    attachments: [
+      { title: "Preview of the same link", from_url: "https://example.com/a?x=1&y=2" },
+      { title: "Build 42", title_link: "https://ci.example.com/42", fallback: "Build 42" },
+    ],
+  });
+  chat.unshift({ ts: "1790000012.000100", user: "U0ALICE", text: "", files: [{ id: "F4", name: "photo.png", permalink: "https://acme.slack.com/files/U/F4/photo.png" }] });
+  chat.push(
+    { ts: "1790000003.000100", subtype: "bot_message", bot_id: "B0GONE", text: "from a removed app" },
+    { ts: "1790000002.000100", subtype: "bot_message", bot_id: "B0CI", text: "build failed" },
+    { ts: "1790000001.000100", subtype: "bot_message", bot_id: "B0CI", text: "build passed" },
+  );
+  chat.push(
+    { ts: "1790000000.900100", user: "U0ALICE", text: ":approval-please: <https://github.com/acme/api/pull/12/files|the fix> and <https://github.com/acme/web.app/pull/7> <https://github.com/acme/api/pull/12>" },
+    { ts: "1790000000.800100", user: "U0ALICE", text: "no request <https://github.com/acme/api/pull/13>" },
+    { ts: "1790000000.700100", user: "U0ALICE", text: ":approval-please: <https://github.com.evil.example/acme/api/pull/14>" },
+  );
+  const start = "1790000000.600100";
+  threadMessages = [
+    { ts: start, thread_ts: start, reply_count: 2, user: "U0ALICE", text: "thread start" },
+    { ts: "1790000000.610100", thread_ts: start, user: "U0BOB", text: "first answer" },
+    { ts: "1790000000.620100", thread_ts: start, user: "U0ALICE", text: "second answer" },
+  ];
+  chat.push(threadMessages[0]);
+  history[MAIN]["D-U0ALICE"] = chat;
+  history[MAIN].G1 = [];
+  const has = (want) => until((w) => [...document.querySelectorAll("#pane-messages .msg-text")].some((el) => el.textContent === w), want);
+  const refreshed = async () => {
+    await page.click("#refresh");
+    await until(() => !document.getElementById("refresh").disabled);
+  };
+  await page.locator('[data-key="acme-community/c:C1"] .row-head').click();
+  await page.waitForSelector("#pane-messages a.approve");
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "approve-light.png") });
+  await page.keyboard.press("2");
+  assert.equal(await page.locator("#list .row .who").textContent(), "", "a saved message that is gone names no sender");
+  assert.match(await page.locator("#list .row .snippet").textContent(), /Message unavailable\./);
+  await page.keyboard.press("g");
+  assert.equal(await focused(), "goto-to");
+  await loaded();
+  await page.keyboard.type("alice");
+  assert.deepEqual(await page.locator("#goto-options .option .label").allTextContents(), ["Alice", "alice, bob"]);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "goto-light.png") });
+  await page.keyboard.press("Enter");
+  await has("older chat :smile:");
+  assert.equal(await page.locator("#goto").isVisible(), false);
+  assert.equal(await page.locator("#pane-title").textContent(), "acmeDirect message with Alice");
+  assert.equal(await page.locator("#pane-actions a.act").getAttribute("href"), "https://app.slack.com/client/T0TEST/D-U0ALICE");
+  assert.equal(await page.locator("#list .row").count(), 4, "the list shows the inbox and gains no row");
+  assert.equal(posts.length, 3, "opening sends nothing");
+
+  // Messages that carry only a bot ID get the bot's name, looked up once
+  assert.deepEqual((await page.locator("#pane-messages .msg-name").allTextContents()).slice(4, 8), ["CI Bot", "CI Bot", "App", "Alice"]);
+  assert.equal(calls.filter((c) => c.method === "bots.info" && c.p.bot === "B0CI").length, 1);
+
+  // Only the emoji with a real GitHub pull request URL gives an Approve link, one per pull request
+  const approve = (scope) => page.locator(`${scope} a.approve`).evaluateAll((els) => els.map((el) => [el.textContent, el.getAttribute("href")]));
+  assert.deepEqual(await approve("#pane-messages"), [
+    ["Approve acme/api#12", "https://github.com/acme/api/pull/12/files#slack-inbox-review"],
+    ["Approve acme/web.app#7", "https://github.com/acme/web.app/pull/7/files#slack-inbox-review"],
+  ]);
+  assert.deepEqual(await approve('[data-key="acme-community/c:C1"]'), [["Approve", "https://github.com/acme/api/pull/21/files#slack-inbox-review"]]);
+  assert.equal(await page.locator("#list a.approve").count(), 1);
+
+  // Emoji are shown by name, in the text and as reactions
+  assert.deepEqual(await page.locator("#pane-messages .reactions .chip").allTextContents(), [":smile: 2", ":wave::skin-tone-2:"]);
+
+  // Files and attachments are links, with or without message text. Previews of a link in the text are left out
+  const links = await page.locator("#pane-messages .attachment").evaluateAll((els) => els.map((el) => [el.textContent, el.getAttribute("href")]));
+  assert.deepEqual(links, [
+    ["Q3 <b>report</b> & notes", "https://files.slack.com/files-pri/T0-F1/q3.pdf"],
+    ["bad.txt (unavailable)", null],
+    ["File (unavailable)", null],
+    ["Build 42", "https://ci.example.com/42"],
+    ["photo.png", "https://acme.slack.com/files/U/F4/photo.png"],
+  ]);
+  assert.equal(await page.locator("#pane-messages .msg").last().locator(".msg-text").count(), 0, "a file name is not repeated as text");
+  assert.equal(await page.locator("#pane-messages .attachments b").count(), 0);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "goto-pane-light.png") });
+
+  // A message with replies opens its thread in the pane. Esc returns to the same place in the conversation
+  assert.deepEqual(await page.locator("#pane-messages .thread-link").allTextContents(), ["2 replies"]);
+  if (SHOTS) await page.locator(".thread-link").scrollIntoViewIfNeeded();
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "replies-light.png") });
+  await page.evaluate(() => (document.getElementById("pane-scroll").scrollTop = 40));
+  await page.evaluate(() => document.querySelector(".thread-link").click());
+  await has("second answer");
+  assert.deepEqual(await page.locator("#pane-messages .msg-text").allTextContents(), ["thread start", "first answer", "second answer"]);
+  assert.equal(await page.locator("#pane-title").textContent(), "acmeThreadAlice");
+  assert.equal(await page.locator("#pane-messages .thread-link").count(), 0);
+  assert.equal(await page.locator("#pane-actions a.act").getAttribute("href"), `https://app.slack.com/client/T0TEST/D-U0ALICE/thread/D-U0ALICE-${start}/${start}`);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "opened-thread-light.png") });
+  await page.fill("#reply-text", "threaded");
+  await page.press("#reply-text", "Enter");
+  await has("threaded");
+  assert.deepEqual([posts.at(-1).channel, posts.at(-1).thread_ts], ["D-U0ALICE", start]);
+  threadMessages[0].reply_count = 3;
+  await refreshed();
+  await page.keyboard.press("Escape");
+  await has("older chat :smile:");
+  assert.equal(await page.evaluate(() => document.getElementById("pane-scroll").scrollTop), 40);
+  await until(() => document.querySelector(".thread-link")?.textContent === "3 replies");
+  assert.equal(await page.locator("#pane-title").textContent(), "acmeDirect message with Alice");
+
+  // Marking the thread read returns to the conversation too
+  await page.evaluate(() => document.querySelector(".thread-link").click());
+  await has("second answer");
+  await page.keyboard.press("e");
+  await has("older chat :smile:");
+  assert.equal(calls.filter((c) => c.method === "subscriptions.thread.mark").at(-1).p.thread_ts, start);
+
+  // It takes replies, updates on refresh, survives Esc and p, and marks up to what was shown
+  await page.keyboard.press("c");
+  await page.keyboard.type("reply here");
+  await page.keyboard.press("Enter");
+  await has("reply here");
+  assert.equal(posts.at(-1).channel, "D-U0ALICE");
+  assert.ok(!("thread_ts" in posts.at(-1)));
+  chat.unshift({ ts: "1790000950.000100", user: "U0ALICE", text: "answer back" });
+  await refreshed();
+  await has("answer back");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#pane").isVisible(), false);
+  await page.keyboard.press("p");
+  assert.equal(await page.locator("#pane-title").textContent(), "acmeDirect message with Alice");
+  await page.keyboard.press("e");
+  assert.equal(await page.locator("#pane").isVisible(), false);
+  const mark = () => calls.filter((c) => c.method === "conversations.mark").at(-1)?.p;
+  for (let i = 0; i < 50 && !mark(); i += 1) await page.waitForTimeout(20);
+  assert.equal(mark().ts, "1790000950.000100");
+
+  // An empty conversation has nothing to mark
+  const marks = () => calls.filter((c) => c.method === "conversations.mark").length;
+  const marked = marks();
+  await page.keyboard.press("g");
+  await loaded();
+  await page.keyboard.type("bob");
+  await page.keyboard.press("Enter");
+  await until(() => document.getElementById("pane-messages").textContent === "No messages.");
+  await page.keyboard.press("e");
+  await refreshed();
+  assert.equal(marks(), marked);
+
+  // A conversation that has an inbox row uses that row
+  await page.keyboard.press("g");
+  await loaded();
+  await page.keyboard.type("#engineering");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".row.sel").getAttribute("data-key"), "acme/c:C1");
+  await page.waitForSelector("#pane-messages .first-unread");
+  await page.keyboard.press("Escape");
+
+  // A direct message Slack refuses to open is reported in the dialog
+  openError = "user_disabled";
+  await page.keyboard.press("g");
+  await loaded();
+  await page.keyboard.type("engel");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#goto-error:not([hidden])");
+  assert.equal(await page.locator("#goto-error").textContent(), "acme.slack.com returned user_disabled for conversations.open.");
+  await page.keyboard.press("Escape");
+
+  // One workspace failing to list leaves the other searchable
+  listError = "enterprise_is_restricted";
+  await page.reload();
+  await until(() => document.querySelectorAll("#list .row").length === 4);
+  await page.setViewportSize({ width: 420, height: 760 });
+  await page.click("#compose-open");
+  await loaded();
+  assert.match(await page.locator("#compose-status").textContent(), /acme-community\.slack\.com returned enterprise_is_restricted for users\.list/);
+  await page.keyboard.type("al");
+  assert.deepEqual(await options(), ["Alice", "alice, bob"]);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "compose-narrow.png") });
+  await close();
+}
+
+// A stand-in for GitHub's review popup, with the attributes its page uses. The button answers only after `delay`.
+function pullRequestPage({ delay = 0, author = false, draft = "comment" }) {
+  return `<!doctype html><button id="b" data-telemetry-action="pull_requests.review.open">Submit review</button><div id="menu"></div><script>
+    window.submits = 0;
+    window.toggles = 0;
+    setTimeout(() => {
+      b.onclick = () => {
+        window.toggles += 1;
+        const open = b.dataset.telemetryAction.endsWith("open");
+        b.dataset.telemetryAction = "pull_requests.review." + (open ? "cancel" : "open");
+        setTimeout(() => {
+          menu.innerHTML = open
+            ? ["comment", "approve", "request changes"].map((v) => '<input type="radio" name="reviewEvent" value="' + v + '"' + (v === "${draft}" ? " checked" : "") + (${author} && v !== "comment" ? " disabled" : "") + ">").join("") + '<button onclick="submits += 1">Submit</button>'
+            : "";
+        }, 50);
+      };
+    }, ${delay});
+  </script>`;
+}
+
+async function testGitHub() {
+  const { context, close } = await launch(respond);
+  const pages = {
+    "/acme/api/pull/1/files": { delay: 600 },
+    "/acme/api/pull/2/files": { author: true },
+    "/acme/api/pull/3/files": { draft: "request changes" },
+    "/acme/api/pull/4/files": {},
+  };
+  await context.route("https://github.com/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: pullRequestPage(pages[new URL(route.request().url()).pathname]) }),
+  );
+  const visit = async (number, fragment, choice) => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(`https://github.com/acme/api/pull/${number}/files${fragment}`);
+    if (choice) await page.waitForFunction((want) => document.querySelector("input:checked")?.value === want, choice);
+    // Long enough for a wrong extra click to show.
+    await page.waitForTimeout(1000);
+    return page.evaluate(() => ({ choice: document.querySelector("input:checked")?.value, toggles, submits, hash: location.hash }));
+  };
+  const link = "#slack-inbox-review";
+  const [late, own, draft, plainVisit] = await Promise.all([
+    visit(1, link, "approve"),
+    visit(2, link, "comment"),
+    visit(3, link, "request changes"),
+    visit(4, "", null),
+  ]);
+  assert.deepEqual(late, { choice: "approve", toggles: 1, submits: 0, hash: "" });
+  assert.deepEqual(own, { choice: "comment", toggles: 1, submits: 0, hash: "" }, "your own pull request cannot be approved");
+  assert.deepEqual(draft, { choice: "request changes", toggles: 1, submits: 0, hash: "" }, "an unfinished review keeps its choice");
+  assert.deepEqual(plainVisit, { choice: undefined, toggles: 0, submits: 0, hash: "" }, "other visits are left alone");
+  await close();
+}
+
+// The tests use separate browsers and run side by side.
+Promise.all([testInbox(), testPane(), testCompose(), testGitHub()]).then(() => console.log("ok")).catch((error) => {
   console.error(error);
   process.exit(1);
 });

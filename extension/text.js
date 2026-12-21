@@ -6,6 +6,9 @@ const BROADCASTS = new Set(["here", "channel", "everyone"]);
 
 const decode = (s) => s.replace(/&(?:amp|lt|gt);/g, (m) => ENTITIES[m]);
 
+// Slack reads &, < and > in message text as markup. Escaped, they arrive as typed.
+export const escapeText = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 function reference(inner, userName) {
   const bar = inner.indexOf("|");
   const target = bar === -1 ? inner : inner.slice(0, bar);

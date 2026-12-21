@@ -16,6 +16,8 @@
     </header>
     <div class="layout">
       <nav class="side" aria-label="Views">
+        <button id="compose-open" class="btn primary compose-open" type="button" title="New message (n)">New message</button>
+        <button id="goto-open" class="btn goto-open" type="button" title="Go to conversation (g)">Go to<span class="wide-only"> conversation</span></button>
         <button class="nav-item" type="button" data-view="inbox">
           <span>Inbox</span><span class="n" id="n-inbox"></span>
         </button>
@@ -25,6 +27,11 @@
         <dl class="keys">
           <div><dt>j k</dt><dd>Move</dd></div>
           <div><dt>Enter</dt><dd>Expand</dd></div>
+          <div><dt>p</dt><dd>Open reading pane</dd></div>
+          <div><dt>c</dt><dd>Reply</dd></div>
+          <div><dt>n</dt><dd>New message</dd></div>
+          <div><dt>g</dt><dd>Go to conversation</dd></div>
+          <div><dt>Esc</dt><dd>Close pane</dd></div>
           <div><dt>o</dt><dd>Open in browser</dd></div>
           <div><dt>O</dt><dd>Open in desktop app</dd></div>
           <div><dt>e</dt><dd>Mark read or complete</dd></div>
@@ -32,10 +39,35 @@
           <div><dt>r</dt><dd>Refresh</dd></div>
         </dl>
       </nav>
-      <main>
-        <div id="notice" class="notice" hidden></div>
-        <div id="list" class="list" role="list"></div>
-      </main>
+      <div class="work">
+        <main>
+          <div id="notice" class="notice" hidden></div>
+          <div id="list" class="list" role="list"></div>
+        </main>
+        <aside id="pane" class="pane" aria-label="Conversation" hidden>
+          <header class="pane-head">
+            <button id="pane-close" class="btn" type="button" title="Close (Esc)">
+              <span class="wide-only">Close</span><span class="narrow-only">Back to list</span>
+            </button>
+            <button id="pane-conv" class="btn" type="button" title="Show the conversation this thread is in" hidden></button>
+            <h2 id="pane-title" class="pane-title"></h2>
+            <span id="pane-actions" class="pane-actions"></span>
+          </header>
+          <div id="pane-scroll" class="pane-scroll">
+            <button id="pane-earlier" class="btn pane-earlier" type="button" hidden></button>
+            <div id="pane-status" class="meta" role="status" hidden></div>
+            <div id="pane-messages" class="pane-messages"></div>
+          </div>
+          <form id="reply" class="reply">
+            <textarea id="reply-text" rows="2" title="Reply (c)"></textarea>
+            <div class="reply-actions">
+              <span class="hint">Enter sends. Shift+Enter adds a line.</span>
+              <button id="reply-send" class="btn primary" type="submit">Send</button>
+              <button id="reply-done" class="btn" type="button"></button>
+            </div>
+          </form>
+        </aside>
+      </div>
     </div>
     <dialog id="settings" class="settings" aria-labelledby="settings-title">
       <form id="ws-form">
@@ -48,6 +80,30 @@
           <button class="btn primary" type="submit">Save</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="compose" class="settings compose" aria-labelledby="compose-title">
+      <form id="compose-form">
+        <h2 id="compose-title">New message</h2>
+        <label for="compose-to">To</label>
+        <input id="compose-to" autocomplete="off" spellcheck="false" placeholder="Person or channel" role="combobox" aria-autocomplete="list" aria-controls="compose-options" aria-expanded="false" />
+        <div id="compose-options" class="options" role="listbox" aria-label="People and channels" hidden></div>
+        <p id="compose-status" class="hint" role="status" hidden></p>
+        <label for="compose-text">Message</label>
+        <textarea id="compose-text" rows="5"></textarea>
+        <p id="compose-error" class="compose-error" role="alert" hidden></p>
+        <div class="settings-actions">
+          <span class="hint compose-hint">Enter sends. Shift+Enter adds a line.</span>
+          <button id="compose-cancel" class="btn" type="button">Cancel</button>
+          <button id="compose-send" class="btn primary" type="submit">Send</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="goto" class="settings compose" aria-labelledby="goto-title">
+      <h2 id="goto-title">Go to conversation</h2>
+      <input id="goto-to" autocomplete="off" spellcheck="false" placeholder="Person or channel" role="combobox" aria-labelledby="goto-title" aria-autocomplete="list" aria-controls="goto-options" aria-expanded="false" />
+      <div id="goto-options" class="options" role="listbox" aria-label="People and channels" hidden></div>
+      <p id="goto-status" class="hint" role="status" hidden></p>
+      <p id="goto-error" class="compose-error" role="alert" hidden></p>
     </dialog>
     <div id="open-menu" class="menu" role="menu" aria-label="Open in" hidden></div>
     <div id="toast" class="toast" role="alert" hidden></div>
