@@ -45,7 +45,9 @@ its root and all replies. A saved item shows the messages up to the saved one, o
 its thread. In a window of 760px or less the pane covers the list.
 
 The reply box posts to the conversation, or to the thread for a thread row. Text
-is sent as plain text, so `*` and `` ` `` are not formatting. **Send** does not
+is sent as plain text, so `*` and `` ` `` are not formatting. Typing `@` and part
+of a name suggests people. A person picked from the list is mentioned and
+notified. An `@name` typed without picking stays text. **Send** does not
 mark anything read. **Send and mark read** also marks the messages shown in the
 pane, and nothing that arrived unseen. Unsent text is kept per row until the tab
 closes. Your own messages do not count as unread.
@@ -55,6 +57,12 @@ button in a thread shows the conversation it is in, and `Esc` goes back to where
 the thread was opened.
 
 Emoji show by name, such as `:smile:`, in messages and as reactions under them.
+Clicking a reaction adds or removes yours. Pointing at a message in the pane shows
+React, Save, and Reply in thread, which also starts a thread.
+
+`u` undoes the last Mark read or Complete, step by step, until the tab closes.
+`s` saves the latest message of the selected row to Later and leaves the row in
+the inbox.
 
 Files and link attachments show as links under their message. A file opens in a
 new tab from Slack with your browser session.
@@ -68,7 +76,7 @@ files. The inbox row has the link too when it holds one such pull
 request.
 
 Go to conversation opens any person, or any channel or group message you are in,
-in the reading pane, unread or not. Its pane updates with each refresh. Picking a
+in the reading pane, unread or not, with the cursor in the reply box. Its pane updates with each refresh. Picking a
 person opens the direct message in Slack and sends nothing.
 
 New message sends to one person, or to a channel or existing group message you
@@ -107,6 +115,8 @@ open Slack the first time.
 | `o` | Open in browser |
 | `O` | Open in desktop app |
 | `e` | Mark read or complete |
+| `u` | Undo mark read or complete |
+| `s` | Save for later |
 | `1` `2` | Inbox, Saved |
 | `r` | Refresh |
 
@@ -119,11 +129,11 @@ badge show the unread count.
 ## Slack methods
 
 `client.counts`, `subscriptions.thread.getView`, `subscriptions.thread.mark`,
-`saved.list`, and `saved.update` are web client methods without public
+`saved.list`, `saved.add`, and `saved.update` are web client methods without public
 documentation. `auth.test`, `users.prefs.get`, `users.info`,
 `conversations.info`, `conversations.history`, `conversations.replies`,
 `conversations.mark`, `conversations.open`, `users.list`, `users.conversations`,
-`bots.info`, and `chat.postMessage` complete the set. The session token is read from
+`bots.info`, `reactions.add`, `reactions.remove`, and `chat.postMessage` complete the set. The session token is read from
 `/ssb/redirect` on the workspace host.
 
 ## Test

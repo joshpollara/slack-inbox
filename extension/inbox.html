@@ -19,10 +19,10 @@
         <button id="compose-open" class="btn primary compose-open" type="button" title="New message (n)">New message</button>
         <button id="goto-open" class="btn goto-open" type="button" title="Go to conversation (g)">Go to<span class="wide-only"> conversation</span></button>
         <button class="nav-item" type="button" data-view="inbox">
-          <span>Inbox</span><span class="n" id="n-inbox"></span>
+          <span><kbd>1</kbd>Inbox</span><span class="n" id="n-inbox"></span>
         </button>
         <button class="nav-item" type="button" data-view="saved">
-          <span>Saved</span><span class="n" id="n-saved"></span>
+          <span><kbd>2</kbd>Saved</span><span class="n" id="n-saved"></span>
         </button>
         <dl class="keys">
           <div><dt>j k</dt><dd>Move</dd></div>
@@ -35,6 +35,8 @@
           <div><dt>o</dt><dd>Open in browser</dd></div>
           <div><dt>O</dt><dd>Open in desktop app</dd></div>
           <div><dt>e</dt><dd>Mark read or complete</dd></div>
+          <div><dt>u</dt><dd>Undo mark read</dd></div>
+          <div><dt>s</dt><dd>Save for later</dd></div>
           <div><dt>1 2</dt><dd>Inbox, Saved</dd></div>
           <div><dt>r</dt><dd>Refresh</dd></div>
         </dl>
@@ -59,6 +61,7 @@
             <div id="pane-messages" class="pane-messages"></div>
           </div>
           <form id="reply" class="reply">
+            <div id="reply-people" class="options above" role="listbox" aria-label="People" hidden></div>
             <textarea id="reply-text" rows="2" title="Reply (c)"></textarea>
             <div class="reply-actions">
               <span class="hint">Enter sends. Shift+Enter adds a line.</span>
@@ -90,6 +93,7 @@
         <p id="compose-status" class="hint" role="status" hidden></p>
         <label for="compose-text">Message</label>
         <textarea id="compose-text" rows="5"></textarea>
+        <div id="compose-people" class="options" role="listbox" aria-label="People" hidden></div>
         <p id="compose-error" class="compose-error" role="alert" hidden></p>
         <div class="settings-actions">
           <span class="hint compose-hint">Enter sends. Shift+Enter adds a line.</span>

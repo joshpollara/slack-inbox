@@ -31,6 +31,7 @@ const gotoToEl = $("goto-to");
 const composeTextEl = $("compose-text");
 const composeSendEl = $("compose-send");
 const MAX_OPTIONS = 8;
+const QUICK_REACTIONS = ["thumbsup", "eyes", "white_check_mark", "heart", "tada"];
 
 // Holding j or k passes over rows without a request for each.
 const PANE_DELAY_MS = 150;
@@ -54,6 +55,8 @@ let busy = false;
 let rerun = false;
 let lastRefresh = 0;
 let toastTimer;
+// Rows marked read or completed, latest last, for undo.
+let doneStack = [];
 
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -91,6 +94,7 @@ function connect(names) {
   pane.row = null;
   pane.opened = null;
   pane.back = null;
+  doneStack = [];
   pane.data.clear();
   resetCompose();
 }
@@ -210,11 +214,103 @@ function toggleOpenMenu(row, anchor) {
   for (const item of items) item.setAttribute("role", "menuitem");
   menuEl.replaceChildren(...items);
   menuEl.dataset.key = row.key;
-  const box = anchor.getBoundingClientRect();
-  menuEl.style.top = `${box.bottom + 4}px`;
-  menuEl.style.right = `${document.documentElement.clientWidth - box.right}px`;
-  menuEl.hidden = false;
+  menuEl.setAttribute("aria-label", "Open in");
+  placeMenu(anchor);
   items[0].focus();
+}
+
+function placeMenu(anchor) {
+  const box = anchor.getBoundingClientRect();
+  menuEl.hidden = false;
+  const below = box.bottom + 4;
+  const fits = below + menuEl.offsetHeight <= window.innerHeight;
+  menuEl.style.top = `${fits ? below : Math.max(4, box.top - 4 - menuEl.offsetHeight)}px`;
+  menuEl.style.right = `${document.documentElement.clientWidth - box.right}px`;
+}
+
+function openReactMenu(row, message, anchor) {
+  const pick = (name) => {
+    closeOpenMenu();
+    react(row, message, name, true);
+  };
+  const input = h("input", { placeholder: "emoji name", "aria-label": "Emoji name", autocomplete: "off", spellcheck: "false" });
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape") closeOpenMenu();
+    const name = input.value.replace(/^[\s:]+|[\s:]+$/g, "").toLowerCase();
+    if (event.key === "Enter" && name) pick(name);
+  });
+  const quick = QUICK_REACTIONS.map((name) => {
+    const button = h("button", { class: "menu-item", type: "button" }, `:${name}:`);
+    button.addEventListener("click", () => pick(name));
+    return button;
+  });
+  const box = h("div", { class: "react-menu" }, input, ...quick);
+  box.addEventListener("click", (event) => event.stopPropagation());
+  menuEl.replaceChildren(box);
+  menuEl.dataset.key = `react:${message.ts}`;
+  menuEl.setAttribute("aria-label", "Add reaction");
+  placeMenu(anchor);
+  input.focus();
+}
+
+async function react(row, message, name, on) {
+  try {
+    await row.space.store.react(row.channel, message.ts, name, on);
+  } catch (error) {
+    toast(describe(error, row.space));
+    return;
+  }
+  // A refresh can have replaced the message while Slack answered.
+  const shown = [...(pane.data.get(row.key)?.messages || []), ...row.messages, row.root, message];
+  for (const m of new Set(shown.filter((x) => x?.ts === message.ts))) {
+    const old = m.reactions.find((r) => r.name === name);
+    const count = (old?.count || 0) + (on ? 1 : -1);
+    const next = { name, count, mine: on };
+    m.reactions = old ? m.reactions.map((r) => (r === old ? next : r)).filter((r) => r.count > 0) : [...m.reactions, next];
+  }
+  if (isCurrent(row)) renderPane("keep");
+  // Replaces a load that began before the reaction and would drop it.
+  if (pane.data.get(row.key)?.messages) loadPane(row, "keep");
+}
+
+async function saveMessage(row, ts) {
+  try {
+    await row.space.store.save(row.channel, ts);
+  } catch (error) {
+    toast(describe(error, row.space));
+    return;
+  }
+  toast("Saved for later.");
+  load(row.space, "saved");
+}
+
+// The latest message, so the saved item shows the conversation up to it.
+function saveRow(row) {
+  if (row.kind === "saved") return;
+  const message = row.messages.at(-1) || pane.data.get(row.key)?.messages?.at(-1);
+  if (message) saveMessage(row, message.ts);
+}
+
+function toolsEl(row, message) {
+  const tool = (label, run) => {
+    const button = h("button", { class: "btn", type: "button" }, label);
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      run(button);
+    });
+    return button;
+  };
+  const tools = [tool("React", (button) => openReactMenu(row, message, button)), tool("Save", () => saveMessage(row, message.ts))];
+  if (!row.thread_ts) {
+    tools.push(
+      tool("Reply in thread", () => {
+        openThread(row, message);
+        replyEl.focus();
+      }),
+    );
+  }
+  return h("div", { class: "tools" }, ...tools);
 }
 
 function attachmentEl({ label, href }) {
@@ -229,9 +325,17 @@ function approveEl({ label, href }, text = `Approve ${label}`) {
 }
 
 // Emoji appear by name everywhere, as in the text of a message.
-const reactionEl = ({ name, count }) => h("span", { class: "chip" }, count > 1 ? `:${name}: ${count}` : `:${name}:`);
+// With `onReact`, a click adds or removes your own reaction.
+function reactionEl({ name, count, mine }, onReact) {
+  const text = count > 1 ? `:${name}: ${count}` : `:${name}:`;
+  const className = mine ? "chip mine" : "chip";
+  if (!onReact) return h("span", { class: className }, text);
+  const button = h("button", { class: className, type: "button", title: mine ? "Remove your reaction" : "Add this reaction" }, text);
+  button.addEventListener("click", () => onReact(name, !mine));
+  return button;
+}
 
-function messageEl(message, isRoot, userName) {
+function messageEl(message, isRoot, userName, onReact) {
   return h(
     "div",
     { class: isRoot ? "msg root" : "msg" },
@@ -243,7 +347,7 @@ function messageEl(message, isRoot, userName) {
     ),
     ...(message.body || message.links.length === 0 ? [h("div", { class: "msg-text" }, rich(message.body, userName))] : []),
     ...(message.links.length > 0 ? [h("div", { class: "attachments" }, ...message.links.map(attachmentEl))] : []),
-    ...(message.reactions.length > 0 ? [h("div", { class: "reactions" }, ...message.reactions.map(reactionEl))] : []),
+    ...(message.reactions.length > 0 ? [h("div", { class: "reactions" }, ...message.reactions.map((r) => reactionEl(r, onReact)))] : []),
     ...(message.approvals.length > 0 ? [h("div", { class: "approvals" }, ...message.approvals.map((pr) => approveEl(pr)))] : []),
   );
 }
@@ -425,7 +529,8 @@ function renderPane(scroll) {
   const cutShort = loaded && data.more && start === 0;
 
   const els = messages.map((message) => {
-    const el = messageEl(message, message.ts === row.thread_ts, row.space.store.knownUser);
+    const el = messageEl(message, message.ts === row.thread_ts, row.space.store.knownUser, (name, on) => react(row, message, name, on));
+    el.append(toolsEl(row, message));
     const inThread = message.thread_ts && message.thread_ts !== message.ts;
     if (!row.thread_ts && (message.replies > 0 || inThread)) {
       const count = message.replies === 1 ? "1 reply" : `${message.replies} replies`;
@@ -649,7 +754,7 @@ async function sendReply(andDone) {
   renderReply();
   let message;
   try {
-    message = await row.space.store.send(row, text);
+    message = await row.space.store.send(row, splitMentions(row.space, text));
   } catch (error) {
     toast(describeSend(error, row.space));
     return;
@@ -708,15 +813,61 @@ function rank(entry, query) {
   return words.includes(query) ? 2 : -1;
 }
 
-// A search field with a list of matches. `target` is the chosen entry.
-function createPicker(inputEl, optionsEl, onChoose) {
-  const picker = { target: null, render, reset };
+function search(entries, query) {
+  return entries
+    .map((entry) => ({ entry, score: rank(entry, query) }))
+    .filter((o) => o.score !== -1)
+    .sort((a, b) => a.score - b.score || a.entry.label.localeCompare(b.entry.label))
+    .slice(0, MAX_OPTIONS)
+    .map((o) => o.entry);
+}
+
+// The list of matches under or over a text field.
+function createOptions(inputEl, optionsEl, choose, showSpace) {
   let options = [];
   let active = 0;
 
+  function draw() {
+    const id = (i) => `${optionsEl.id}-${i}`;
+    optionsEl.replaceChildren(
+      ...options.map((entry, i) => {
+        const el = h("div", { class: "option", role: "option", id: id(i), "aria-selected": String(i === active) });
+        if (showSpace && spaces.length > 1) el.append(h("span", { class: "chip ws-chip" }, entry.space.name));
+        el.append(h("span", { class: "label" }, entry.label), h("span", { class: "snippet" }, entry.detail ? ` ${entry.detail}` : ""));
+        // mousedown would move focus out of the field before the click lands.
+        el.addEventListener("mousedown", (event) => event.preventDefault());
+        el.addEventListener("click", () => choose(entry));
+        return el;
+      }),
+    );
+    const open = options.length > 0;
+    optionsEl.hidden = !open;
+    if (inputEl.getAttribute("role") === "combobox") inputEl.setAttribute("aria-expanded", String(open));
+    if (open) inputEl.setAttribute("aria-activedescendant", id(active));
+    else inputEl.removeAttribute("aria-activedescendant");
+  }
+
+  return {
+    current: () => options[active],
+    set(next) {
+      active = 0;
+      options = next;
+      draw();
+    },
+    step(by) {
+      active = (active + by + options.length) % options.length;
+      draw();
+    },
+  };
+}
+
+// A search field with a list of matches. `target` is the chosen entry.
+function createPicker(inputEl, optionsEl, onChoose) {
+  const picker = { target: null, render, reset };
+  const options = createOptions(inputEl, optionsEl, choose, true);
+
   function reset() {
     picker.target = null;
-    active = 0;
     inputEl.value = "";
     render();
   }
@@ -730,59 +881,115 @@ function createPicker(inputEl, optionsEl, onChoose) {
 
   function render() {
     const query = inputEl.value.trim().toLowerCase().replace(/^[#@]/, "");
-    options = [];
-    if (query && !picker.target) {
-      options = directory
-        .map((entry) => ({ entry, score: rank(entry, query) }))
-        .filter((o) => o.score !== -1)
-        .sort((a, b) => a.score - b.score || a.entry.label.localeCompare(b.entry.label))
-        .slice(0, MAX_OPTIONS)
-        .map((o) => o.entry);
-    }
-    active = Math.max(0, Math.min(active, options.length - 1));
-    const id = (i) => `${optionsEl.id}-${i}`;
-    optionsEl.replaceChildren(
-      ...options.map((entry, i) => {
-        const el = h("div", { class: "option", role: "option", id: id(i), "aria-selected": String(i === active) });
-        if (spaces.length > 1) el.append(h("span", { class: "chip ws-chip" }, entry.space.name));
-        el.append(h("span", { class: "label" }, entry.label), h("span", { class: "snippet" }, entry.detail ? ` ${entry.detail}` : ""));
-        // mousedown would move focus out of the field before the click lands.
-        el.addEventListener("mousedown", (event) => event.preventDefault());
-        el.addEventListener("click", () => choose(entry));
-        return el;
-      }),
-    );
-    const open = options.length > 0;
-    optionsEl.hidden = !open;
-    inputEl.setAttribute("aria-expanded", String(open));
-    if (open) inputEl.setAttribute("aria-activedescendant", id(active));
-    else inputEl.removeAttribute("aria-activedescendant");
+    options.set(query && !picker.target ? search(directory, query) : []);
   }
 
   inputEl.addEventListener("input", () => {
     picker.target = null;
-    active = 0;
     render();
   });
   inputEl.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
+    const current = options.current();
     const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-    if (step && options.length > 0) {
+    if (step && current) {
       event.preventDefault();
-      active = (active + step + options.length) % options.length;
-      render();
+      options.step(step);
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (event.repeat) return;
-      if (options.length > 0) choose(options[active]);
+      if (current) choose(current);
       else if (picker.target) onChoose(picker.target);
-    } else if (event.key === "Tab" && !event.shiftKey && options.length > 0) {
+    } else if (event.key === "Tab" && !event.shiftKey && current) {
       event.preventDefault();
-      choose(options[active]);
+      choose(current);
     }
   });
   return picker;
 }
+
+// People per workspace for mentions. A failed load is tried again after a minute.
+const people = new WeakMap();
+
+function loadPeople(space) {
+  if (!people.has(space)) {
+    const loading = space.store.directory().then(({ items, error }) => {
+      if (error) {
+        toast(describe(error, space));
+        setTimeout(() => people.delete(space), 60_000);
+      }
+      return items.filter((item) => item.user);
+    });
+    people.set(space, loading);
+  }
+  return people.get(space);
+}
+
+// Names inserted from the list. Only these turn into mentions, so a typed @ stays text.
+const mentioned = new Map();
+
+function splitMentions(space, text) {
+  const known = [...mentioned.values()].filter((m) => m.space === space).sort((a, b) => b.name.length - a.name.length);
+  if (known.length === 0) return [{ text }];
+  const names = known.map((m) => m.name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
+  const parts = [];
+  let last = 0;
+  for (const match of text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}_@])@(${names})(?![\\p{L}\\p{N}_])`, "gu"))) {
+    if (match.index > last) parts.push({ text: text.slice(last, match.index) });
+    parts.push({ user: known.find((m) => m.name === match[1]).user });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) parts.push({ text: text.slice(last) });
+  return parts;
+}
+
+// Suggests people while an @name is typed. Must be set up before the field's own Enter and Escape handling.
+function createMentions(textEl, optionsEl, getSpace) {
+  const options = createOptions(textEl, optionsEl, choose, false);
+  const typed = () => /(?:^|[\s(])@([^\s@]+)$/.exec(textEl.value.slice(0, textEl.selectionStart))?.[1];
+
+  async function update() {
+    const space = getSpace();
+    if (!space || !typed()) {
+      options.set([]);
+      return;
+    }
+    const items = await loadPeople(space);
+    const query = typed();
+    if (space !== getSpace() || !query || document.activeElement !== textEl) options.set([]);
+    else options.set(search(items, query.toLowerCase()));
+  }
+
+  async function choose(item) {
+    const space = getSpace();
+    const query = typed();
+    options.set([]);
+    if (!space || !query) return;
+    const items = await loadPeople(space);
+    // Two people can share a display name. The handle is unique.
+    const shared = items.filter((other) => other.label === item.label).length > 1;
+    const name = shared && item.handle ? item.handle : item.label;
+    mentioned.set(`${space.name}/${name}`, { space, name, user: item.user });
+    textEl.setRangeText(`@${name} `, textEl.selectionStart - query.length - 1, textEl.selectionStart, "end");
+    textEl.dispatchEvent(new Event("input"));
+  }
+
+  textEl.addEventListener("input", update);
+  textEl.addEventListener("blur", () => options.set([]));
+  textEl.addEventListener("keydown", (event) => {
+    if (event.isComposing || !options.current()) return;
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (step) options.step(step);
+    else if (event.key === "Escape") options.set([]);
+    else if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) choose(options.current());
+    else return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  });
+}
+
+createMentions(replyEl, $("reply-people"), () => pane.row?.space);
+createMentions(composeTextEl, $("compose-people"), () => composePicker.target?.space);
 
 const composePicker = createPicker(toEl, $("compose-options"), () => {
   setLine("compose-error", "");
@@ -851,6 +1058,7 @@ async function openConversation(entry) {
   gotoEl.close();
   state.view = "inbox";
   select(row);
+  replyEl.focus();
 }
 
 async function sendCompose() {
@@ -874,7 +1082,7 @@ async function sendCompose() {
   setLine("compose-error", "");
   setSending(true);
   try {
-    await target.space.store.sendNew(target, text);
+    await target.space.store.sendNew(target, splitMentions(target.space, text));
   } catch (error) {
     // The dialog covers the toast, so the error goes inside it.
     const message = describeSend(error, target.space);
@@ -904,13 +1112,53 @@ async function done(row, markTs = shownTs(row)) {
   if (state.selected === row.key && pane.row?.key === row.key && pane.back?.key === row.key) leaveThread();
   else if (state.selected === row.key) state.selected = (row.opened ? null : rows[index + 1] || rows[index - 1])?.key ?? null;
   render();
-  try {
-    await (row.kind === "saved" ? row.space.store.completeSaved(row) : row.space.store.markRead(row, markTs));
-  } catch (error) {
-    state.hidden.delete(hiddenKey(row));
-    render();
-    toast(describe(error, row.space));
+  const mark = async () => {
+    try {
+      await (row.kind === "saved" ? row.space.store.completeSaved(row) : row.space.store.markRead(row, markTs));
+      return true;
+    } catch (error) {
+      state.hidden.delete(hiddenKey(row));
+      render();
+      toast(describe(error, row.space));
+      return false;
+    }
+  };
+  const marked = mark();
+  doneStack.push({ row, marked });
+  await marked;
+}
+
+async function undo() {
+  const entry = doneStack.pop();
+  if (!entry) {
+    toast("Nothing to undo.");
+    return;
   }
+  const { row, marked } = entry;
+  // A mark that Slack refused has already put its row back.
+  if (!(await marked)) return;
+  if (row.opened) {
+    toast("Mark read cannot be undone here, because the pane did not show where unread started.");
+    return;
+  }
+  const { store } = row.space;
+  try {
+    await (row.kind === "saved" ? store.reopenSaved(row) : store.markUnread(row));
+  } catch (error) {
+    doneStack.push(entry);
+    toast(describe(error, row.space));
+    return;
+  }
+  if (!spaces.includes(row.space)) return;
+  state.hidden.delete(hiddenKey(row));
+  state.view = row.kind === "saved" ? "saved" : "inbox";
+  // The row shows at once. The refresh then brings what Slack has.
+  const view = row.space[state.view];
+  if (!view.rows?.some((r) => r.key === row.key)) view.rows = [...(view.rows || []), row];
+  state.selected = row.key;
+  render();
+  listEl.querySelector(".row.sel")?.scrollIntoView({ block: "nearest" });
+  refresh();
 }
 
 function show(view) {
@@ -994,6 +1242,8 @@ document.addEventListener("keydown", (event) => {
     o: () => row && openInSlack(slackUrl(row, "web")),
     O: () => row && openInSlack(slackUrl(row, "app")),
     e: () => row && done(row),
+    u: () => undo(),
+    s: () => row && saveRow(row),
     r: () => refresh(),
     1: () => show("inbox"),
     2: () => show("saved"),
@@ -1052,6 +1302,8 @@ sendDoneEl.addEventListener("click", () => sendReply(true));
 document.addEventListener("click", closeOpenMenu);
 window.addEventListener("resize", closeOpenMenu);
 document.querySelector("main").addEventListener("scroll", closeOpenMenu);
+// A reload also moves the scroll position, and must not close a menu in use.
+paneScrollEl.addEventListener("wheel", closeOpenMenu, { passive: true });
 
 $("ws-form").addEventListener("submit", (event) => {
   event.preventDefault();

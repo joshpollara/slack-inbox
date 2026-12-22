@@ -62,6 +62,11 @@ button {
   cursor: pointer;
 }
 
+/* The text cursor does not blink. */
+textarea {
+  caret-animation: manual;
+}
+
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -138,6 +143,18 @@ button {
   border-radius: 0 16px 16px 0;
   background: none;
   text-align: left;
+}
+
+.nav-item kbd {
+  display: inline-block;
+  min-width: 18px;
+  margin-right: 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-align: center;
 }
 
 .nav-item:hover {
@@ -537,6 +554,69 @@ a.attachment {
   margin-right: 0;
 }
 
+button.chip {
+  background: none;
+}
+
+button.chip:hover,
+.chip.mine {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pane .msg {
+  position: relative;
+}
+
+.tools {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+}
+
+.msg:hover .tools,
+.tools:focus-within {
+  opacity: 1;
+}
+
+.react-menu {
+  display: flex;
+  flex-direction: column;
+  width: 190px;
+}
+
+.react-menu input {
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+}
+
+button.menu-item {
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+.options.above {
+  position: absolute;
+  right: 16px;
+  bottom: calc(100% + 4px);
+  left: 16px;
+  z-index: 5;
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.18);
+}
+
+.pane-scroll {
+  z-index: 0;
+}
+
 .approvals {
   display: flex;
   flex-wrap: wrap;
@@ -659,6 +739,7 @@ a.attachment {
 }
 
 .reply {
+  position: relative;
   padding: 12px 16px;
   border-top: 1px solid var(--border);
 }

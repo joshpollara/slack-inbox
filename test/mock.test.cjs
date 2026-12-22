@@ -883,6 +883,9 @@ async function testCompose() {
   await page.keyboard.press("Enter");
   await has("older chat :smile:");
   assert.equal(await page.locator("#goto").isVisible(), false);
+  assert.equal(await focused(), "reply-text", "the cursor is in the reply box");
+  assert.equal(await page.evaluate(() => getComputedStyle(document.activeElement).caretAnimation), "manual", "the cursor does not blink");
+  assert.equal(await page.inputValue("#reply-text"), "");
   assert.equal(await page.locator("#pane-title").textContent(), "acmeDirect message with Alice");
   assert.equal(await page.locator("#pane-actions a.act").getAttribute("href"), "https://app.slack.com/client/T0TEST/D-U0ALICE");
   assert.equal(await page.locator("#list .row").count(), 4, "the list shows the inbox and gains no row");
@@ -977,6 +980,7 @@ async function testCompose() {
   await page.keyboard.type("bob");
   await page.keyboard.press("Enter");
   await until(() => document.getElementById("pane-messages").textContent === "No messages.");
+  await page.keyboard.press("Escape");
   await page.keyboard.press("e");
   await refreshed();
   assert.equal(marks(), marked);
@@ -988,6 +992,7 @@ async function testCompose() {
   await page.keyboard.press("Enter");
   assert.equal(await page.locator(".row.sel").getAttribute("data-key"), "acme/c:C1");
   await page.waitForSelector("#pane-messages .first-unread");
+  assert.equal(await focused(), "reply-text");
   await page.keyboard.press("Escape");
 
   // A direct message Slack refuses to open is reported in the dialog
@@ -1012,6 +1017,187 @@ async function testCompose() {
   assert.deepEqual(await options(), ["Alice", "alice, bob"]);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "compose-narrow.png") });
+  await close();
+}
+
+async function testTriage() {
+  const backend = paneBackend();
+  const { at, root, posts } = backend;
+  const saved = [];
+  let refuse = null;
+  const person = (id, name, display, real) => ({ id, name, real_name: real, profile: { display_name: display } });
+  const { calls, page, close } = await launch((log, host, method, p) => {
+    if (method === refuse) return { ok: false, error: "refused_test" };
+    switch (method) {
+      case "users.list":
+        return {
+          ok: true,
+          members: [person("U0ALICE", "alice", "Alice", "Alice Example"), person("U0SAM1", "sam.one", "Sam", "Sam One"), person("U0SAM2", "sam.two", "Sam", "Sam Two")],
+        };
+      case "users.conversations":
+        return { ok: true, channels: [] };
+      case "saved.add":
+        saved.push(p);
+        return { ok: true };
+      case "saved.list":
+        return { ok: true, saved_items: saved.map((s) => ({ item_type: "message", item_id: s.item_id, ts: s.ts, state: s.state || "in_progress", date_created: 1790000999 })) };
+      case "saved.update":
+        saved.find((s) => s.ts === p.ts).state = p.mark === "completed" ? "completed" : "in_progress";
+        return { ok: true };
+      case "reactions.add":
+      case "reactions.remove": {
+        const on = method === "reactions.add";
+        backend.channels[p.channel].find((m) => m.ts === p.timestamp).reactions = on ? [{ name: p.name, users: ["U0ME"], count: 1 }] : [];
+        return { ok: true };
+      }
+      default:
+        return backend.answer(log, host, method, p);
+    }
+  });
+  const until = (fn, arg) => page.waitForFunction(fn, arg, { timeout: 5000 });
+  const rowCount = (n) => until((want) => document.querySelectorAll("#list .row").length === want, n);
+  const has = (want) => until((w) => [...document.querySelectorAll("#pane-messages .msg-text")].some((el) => el.textContent === w), want);
+  const selected = () => page.locator("#list .row.sel").getAttribute("data-key");
+  const last = (method) => calls.filter((c) => c.method === method).at(-1)?.p;
+  const toast = (want) => until((w) => !document.getElementById("toast").hidden && document.getElementById("toast").textContent === w, want);
+  const c1 = page.locator('[data-key="acme/c:C1"]');
+  const suggested = (n) => until((want) => document.querySelectorAll("#reply-people .option").length === want, n);
+
+  await page.fill("#ws", "acme");
+  await page.press("#ws", "Enter");
+  await rowCount(3);
+  assert.deepEqual(await page.locator(".nav-item kbd").allTextContents(), ["1", "2"]);
+
+  // Mentions: only a picked name becomes one. Escape closes the list before it leaves the box
+  await c1.locator(".row-head").click();
+  await has("old 69");
+  await page.keyboard.press("c");
+  await page.keyboard.type("hi @ali");
+  await suggested(1);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "mention-light.png") });
+  await page.keyboard.press("Escape");
+  await suggested(0);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "reply-text");
+  await page.keyboard.type("c");
+  await suggested(1);
+  await page.keyboard.press("Enter");
+  await until(() => document.getElementById("reply-text").value === "hi @Alice ");
+  assert.equal(posts.length, 0, "Enter picks the person and does not send");
+  await page.keyboard.type("& @bob see https://example.com/x. ok @sam");
+  await suggested(2);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Tab");
+  await until(() => document.getElementById("reply-text").value.endsWith("@sam.two "));
+  await page.keyboard.press("Enter");
+  await has("hi @Alice & @bob see https://example.com/x. ok @sam.two ".replace("@sam.two", "@U0SAM2"));
+  assert.equal(posts[0].text, "hi <@U0ALICE> &amp; @bob see https://example.com/x. ok <@U0SAM2> ");
+  assert.deepEqual(JSON.parse(posts[0].blocks), [
+    {
+      type: "rich_text",
+      elements: [
+        {
+          type: "rich_text_section",
+          elements: [
+            { type: "text", text: "hi " },
+            { type: "user", user_id: "U0ALICE" },
+            { type: "text", text: " & @bob see " },
+            { type: "link", url: "https://example.com/x" },
+            { type: "text", text: ". ok " },
+            { type: "user", user_id: "U0SAM2" },
+            { type: "text", text: " " },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  // Without a mention the message has no blocks
+  await page.keyboard.type("Alice@Alice @Alicent");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("c");
+  await page.keyboard.press("Enter");
+  await has("Alice@Alice @Alicent");
+  assert.ok(!("blocks" in posts[1]));
+  await page.keyboard.press("Escape");
+
+  // React from the menu, by name, and by clicking a reaction
+  const message = page.locator("#pane-messages .msg", { hasText: "first unread" });
+  await message.hover();
+  await message.getByRole("button", { name: "React" }).click();
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "react-light.png") });
+  await page.keyboard.type(":Eyes:");
+  await page.keyboard.press("Enter");
+  await message.locator(".chip.mine").waitFor();
+  assert.equal(await message.locator(".chip").textContent(), ":eyes:");
+  assert.deepEqual(last("reactions.add"), { channel: "C1", timestamp: at(100), name: "eyes", token: TOKENS[MAIN] });
+  await message.locator(".chip").click();
+  await message.locator(".chip").waitFor({ state: "detached" });
+  assert.equal(last("reactions.remove").name, "eyes");
+  refuse = "reactions.add";
+  await message.hover();
+  await message.getByRole("button", { name: "React" }).click();
+  await page.getByRole("button", { name: ":tada:" }).click();
+  await toast("acme.slack.com returned refused_test for reactions.add.");
+  assert.equal(await message.locator(".chip").count(), 0);
+  refuse = null;
+
+  // Reply in thread works on a message without replies
+  await message.hover();
+  await message.getByRole("button", { name: "Reply in thread" }).click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "reply-text");
+  await page.keyboard.type("new thread");
+  await page.keyboard.press("Enter");
+  await has("new thread");
+  assert.deepEqual([posts.at(-1).channel, posts.at(-1).thread_ts], ["C1", at(100)]);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await has("first unread");
+
+  // Save the row's latest message, or one message. The row stays
+  await page.keyboard.press("s");
+  await until(() => document.getElementById("n-saved").textContent === "1");
+  assert.equal(last("saved.add").ts, at(102));
+  assert.equal(last("saved.add").item_id, "C1");
+  await message.hover();
+  await message.getByRole("button", { name: "Save" }).click();
+  await until(() => document.getElementById("n-saved").textContent === "2");
+  assert.equal(last("saved.add").ts, at(100));
+  assert.equal(await page.locator("#list .row").count(), 3);
+
+  // Undo brings rows back in reverse order, for a conversation and a thread, and keeps them after the refresh
+  await page.keyboard.press("e");
+  await rowCount(2);
+  await page.locator(`[data-key="acme/t:C1:${root}"] .row-head`).click();
+  await page.keyboard.press("e");
+  await rowCount(1);
+  await page.keyboard.press("u");
+  await rowCount(2);
+  assert.equal(await selected(), `acme/t:C1:${root}`);
+  assert.deepEqual(last("subscriptions.thread.mark"), { channel: "C1", thread_ts: root, ts: "1790000203.000099", read: "0", token: TOKENS[MAIN] });
+  await page.keyboard.press("u");
+  await rowCount(3);
+  assert.equal(await selected(), "acme/c:C1");
+  assert.equal(last("conversations.mark").ts, at(69));
+  await until(() => !document.getElementById("refresh").disabled);
+  await page.click("#refresh");
+  await until(() => !document.getElementById("refresh").disabled);
+  assert.equal(await page.locator("#list .row").count(), 3);
+  await page.keyboard.press("u");
+  await toast("Nothing to undo.");
+
+  // Undo of Complete
+  await page.keyboard.press("2");
+  await rowCount(2);
+  await page.keyboard.press("j");
+  await page.keyboard.press("e");
+  await rowCount(1);
+  await page.keyboard.press("u");
+  await rowCount(2);
+  assert.equal(last("saved.update").mark, "uncompleted");
+
+  await page.setViewportSize({ width: 420, height: 760 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "sidebar-narrow.png") });
   await close();
 }
 
@@ -1070,7 +1256,7 @@ async function testGitHub() {
 }
 
 // The tests use separate browsers and run side by side.
-Promise.all([testInbox(), testPane(), testCompose(), testGitHub()]).then(() => console.log("ok")).catch((error) => {
+Promise.all([testInbox(), testPane(), testCompose(), testTriage(), testGitHub()]).then(() => console.log("ok")).catch((error) => {
   console.error(error);
   process.exit(1);
 });

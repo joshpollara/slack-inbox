@@ -49,6 +49,26 @@ function messageLinks(m) {
   ];
 }
 
+// The timestamp just before `ts`. Reading up to it leaves `ts` unread.
+function before(ts) {
+  const digits = String(BigInt(ts.replace(".", "")) - 1n);
+  return `${digits.slice(0, -6)}.${digits.slice(-6)}`;
+}
+
+// Links in a rich text block need their own element. In plain text Slack finds them itself.
+function textElements(text) {
+  const out = [];
+  let last = 0;
+  for (const match of text.matchAll(/https?:\/\/[^\s<>]+/g)) {
+    const url = match[0].replace(/[.,;:!?)]+$/, "");
+    if (match.index > last) out.push({ type: "text", text: text.slice(last, match.index) });
+    out.push({ type: "link", url });
+    last = match.index + url.length;
+  }
+  if (last < text.length) out.push({ type: "text", text: text.slice(last) });
+  return out;
+}
+
 const APPROVAL_EMOJI = ":approval-please:";
 const PR_URL = /https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/(\d+)/g;
 
@@ -188,6 +208,7 @@ export function createStore(client) {
       for (const [, id] of (m.text || "").matchAll(USER_REF)) mentioned.add(id);
     }
     await mapLimit([...mentioned], 4, userName);
+    const me = (await self().catch(() => ({}))).user;
     return Promise.all(
       raw.map(async (m) => {
         const links = messageLinks(m);
@@ -201,7 +222,7 @@ export function createStore(client) {
           links,
           approvals: approvals(m),
           replies: m.reply_count || 0,
-          reactions: (m.reactions || []).map((r) => ({ name: r.name, count: r.count || r.users?.length || 1 })),
+          reactions: (m.reactions || []).map((r) => ({ name: r.name, count: r.count || r.users?.length || 1, mine: Boolean(r.users?.includes(me)) })),
         };
       }),
     );
@@ -467,15 +488,20 @@ export function createStore(client) {
   }
 
   // Once Slack accepts the message nothing here may throw, or a retry would post it twice.
-  async function send(row, text) {
+  // `parts` is the text split around mentions. Only a block notifies the people in it.
+  async function send(row, parts) {
+    const text = parts.map((p) => (p.user ? `<@${p.user}>` : escapeText(p.text))).join("");
+    const elements = parts.flatMap((p) => (p.user ? [{ type: "user", user_id: p.user }] : textElements(p.text)));
+    const blocks = [{ type: "rich_text", elements: [{ type: "rich_text_section", elements }] }];
     const data = await client.api("chat.postMessage", {
       channel: row.channel,
-      text: escapeText(text),
+      text,
       mrkdwn: "false",
+      ...(parts.some((p) => p.user) && { blocks: JSON.stringify(blocks) }),
       ...(row.thread_ts && { thread_ts: row.thread_ts }),
     });
     const me = await self().catch(() => ({}));
-    const raw = { user: me.user, text: escapeText(text), ...data.message, ts: data.ts || data.message?.ts };
+    const raw = { user: me.user, text, ...data.message, ts: data.ts || data.message?.ts };
     return (await normalize([raw]))[0];
   }
 
@@ -523,8 +549,8 @@ export function createStore(client) {
     return item.channel || (await client.api("conversations.open", { users: item.user })).channel.id;
   }
 
-  async function sendNew(item, text) {
-    return send({ channel: await channelOf(item) }, text);
+  async function sendNew(item, parts) {
+    return send({ channel: await channelOf(item) }, parts);
   }
 
   async function markRead(row, ts = row.markTs) {
@@ -541,6 +567,30 @@ export function createStore(client) {
     }
   }
 
+  async function markUnread(row) {
+    const ts = Number(row.lastRead) ? row.lastRead : before(row.messages[0].ts);
+    if (row.kind === "thread") {
+      await client.api("subscriptions.thread.mark", { channel: row.channel, thread_ts: row.thread_ts, ts, read: "0" });
+    } else {
+      await client.api("conversations.mark", { channel: row.channel, ts });
+      convRows.delete(row.channel);
+    }
+  }
+
+  const save = (channel, ts) => client.api("saved.add", { item_type: "message", item_id: channel, ts, date_due: "0" });
+
+  const react = (channel, ts, name, on) => client.api(on ? "reactions.add" : "reactions.remove", { channel, timestamp: ts, name });
+
+  async function reopenSaved(row) {
+    await client.api("saved.update", {
+      item_type: "message",
+      item_id: row.channel,
+      ts: row.ts,
+      mark: "uncompleted",
+      date_due: String(row.due || 0),
+    });
+  }
+
   async function completeSaved(row) {
     await client.api("saved.update", {
       item_type: "message",
@@ -553,5 +603,5 @@ export function createStore(client) {
 
   const knownUser = (id) => names.users[id];
 
-  return { self, loadInbox, loadSaved, loadContext, loadEarlier, send, directory, channelOf, sendNew, markRead, completeSaved, knownUser };
+  return { self, loadInbox, loadSaved, loadContext, loadEarlier, send, directory, channelOf, sendNew, markRead, markUnread, save, react, reopenSaved, completeSaved, knownUser };
 }
