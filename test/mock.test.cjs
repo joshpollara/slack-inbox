@@ -478,6 +478,8 @@ async function testPane() {
   await settled();
   assert.deepEqual(await paneTexts(), ["root question", "reply 0", "reply 1", "reply 2", "reply 3"]);
   assert.equal(await page.locator("#pane-messages .first-unread .msg-text").textContent(), "reply 3");
+  assert.equal(await page.locator("#pane-messages .divider + .first-unread").count(), 1, "the Unread line is just above it");
+  assert.equal(await page.locator("#pane-messages .divider").textContent(), "Unread");
   assert.equal(await text("#pane-title"), "acmeThread#engineering");
   assert.deepEqual(await page.locator("#pane-actions .act").allTextContents(), ["Open", "Mark read"]);
   assert.equal(await visible("#pane-earlier"), false);

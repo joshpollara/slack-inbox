@@ -738,6 +738,22 @@ button.menu-item {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+.divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.divider::before,
+.divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--accent);
+}
+
 .reply {
   position: relative;
   padding: 12px 16px;

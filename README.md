@@ -40,7 +40,8 @@ After editing files, press the reload button for the extension on
 
 Selecting a row, with a click or `j` and `k`, opens it in the reading pane below
 the list. `Enter` expands the row inside the list instead. A conversation shows
-its unread messages, with earlier messages above them for context. A thread shows
+its unread messages below an Unread line, with earlier messages above it for
+context. A thread shows
 its root and all replies. A saved item shows the messages up to the saved one, or
 its thread. In a window of 760px or less the pane covers the list.
 

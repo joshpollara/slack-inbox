@@ -541,7 +541,11 @@ function renderPane(scroll) {
     if (saved && message.ts === row.ts) el.classList.add("target");
     return el;
   });
-  if (start !== -1) els[start].classList.add("first-unread");
+  if (start !== -1) {
+    els[start].classList.add("first-unread");
+    // When earlier unread messages are not loaded, the line would be in the wrong place.
+    if (!cutShort) els.splice(start, 0, h("div", { class: "divider", role: "separator" }, "Unread"));
+  }
   if (loaded && messages.length === 0) els.push(h("div", { class: "meta" }, "No messages."));
   if (loaded && saved && !row.thread_ts) {
     const end = messages.findLastIndex((m) => !m.sent) + 1;
