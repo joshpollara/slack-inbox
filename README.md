@@ -38,7 +38,14 @@ After editing files, press the reload button for the extension on
   sets the Slack read marker for the conversation or thread.
 - **Saved**: in-progress items from Later. Complete marks the item completed.
 
-Selecting a row, with a click or `j` and `k`, opens it in the reading pane below
+## Basic and Advanced mode
+
+Slack Inbox starts in Basic mode: the list, with `Enter` or a click to expand a
+row, Open, and Mark read. Advanced mode, a checkbox in Settings, adds everything
+below up to the key table, and the keys marked Advanced. The choice is kept in
+this browser.
+
+In Advanced mode, selecting a row, with a click or `j` and `k`, opens it in the reading pane below
 the list. `Enter` expands the row inside the list instead. A conversation shows
 its unread messages below an Unread line, with earlier messages above it for
 context. A thread shows
@@ -108,16 +115,16 @@ open Slack the first time.
 |---|---|
 | `j` `k` | Move |
 | `Enter` | Expand |
-| `p` | Open the reading pane |
-| `c` | Reply |
-| `n` | New message |
-| `g` | Go to conversation |
-| `Esc` | Leave the reply box, then close the pane |
+| `p` | Open the reading pane (Advanced) |
+| `c` | Reply (Advanced) |
+| `n` | New message (Advanced) |
+| `g` | Go to conversation (Advanced) |
+| `Esc` | Leave the reply box, then close the pane (Advanced) |
 | `o` | Open in browser |
 | `O` | Open in desktop app |
 | `e` | Mark read or complete |
-| `u` | Undo mark read or complete |
-| `s` | Save for later |
+| `u` | Undo mark read or complete (Advanced) |
+| `s` | Save for later (Advanced) |
 | `1` `2` | Inbox, Saved |
 | `r` | Refresh |
 

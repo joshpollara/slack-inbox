@@ -4,6 +4,7 @@ import { SlackError, createClient } from "./slack.js";
 import { plain, rich } from "./text.js";
 
 const WORKSPACES_KEY = "si.workspaces";
+const ADVANCED_KEY = "si.advanced";
 const VIEWS = ["inbox", "saved"];
 
 const $ = (id) => document.getElementById(id);
@@ -44,6 +45,8 @@ const state = {
   expanded: new Set(),
   hidden: new Set(),
   reading: false,
+  // Basic mode is the list alone. Advanced mode adds the pane and everything around it.
+  advanced: false,
 };
 
 // `data` holds loaded messages, `drafts` unsent text, `sending` posts in flight. All are keyed by row key.
@@ -73,6 +76,25 @@ function parseWorkspaces(text) {
     .map((w) => w.replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/\.slack\.com$/, "").toLowerCase())
     .filter(Boolean);
   return [...new Set(names)];
+}
+
+function savedAdvanced() {
+  try {
+    return localStorage.getItem(ADVANCED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setAdvanced(on) {
+  state.advanced = on;
+  document.body.classList.toggle("advanced", on);
+  if (!on) {
+    state.reading = false;
+    pane.opened = null;
+    pane.back = null;
+    for (const dialog of [composeEl, gotoEl]) if (dialog.open) dialog.close();
+  }
 }
 
 function savedWorkspaces() {
@@ -411,7 +433,8 @@ function rowEl(row) {
   );
   head.addEventListener("click", () => {
     state.selected = row.key;
-    openPane();
+    if (state.advanced) openPane();
+    else toggle(row);
   });
 
   const classes = ["row"];
@@ -664,6 +687,7 @@ async function loadEarlier() {
 }
 
 function openPane() {
+  if (!state.advanced) return;
   const rows = visibleRows(state.view);
   if (![...rows, pane.row, pane.opened].some((row) => row?.key === state.selected)) {
     if (rows.length === 0) return;
@@ -791,7 +815,12 @@ function move(delta) {
   const index = rows.findIndex((row) => row.key === state.selected);
   const next = index === -1 ? 0 : Math.min(rows.length - 1, Math.max(0, index + delta));
   state.selected = rows[next].key;
-  openPane();
+  if (state.advanced) {
+    openPane();
+    return;
+  }
+  render();
+  listEl.querySelector(".row.sel")?.scrollIntoView({ block: "nearest" });
 }
 
 // The people and channels of every workspace, shared by both dialogs.
@@ -1252,7 +1281,8 @@ document.addEventListener("keydown", (event) => {
     1: () => show("inbox"),
     2: () => show("saved"),
   };
-  const action = keys[event.key];
+  const ADVANCED_KEYS = new Set(["p", "c", "n", "g", "Escape", "u", "s"]);
+  const action = state.advanced || !ADVANCED_KEYS.has(event.key) ? keys[event.key] : null;
   if (!action) return;
   event.preventDefault();
   action();
@@ -1318,6 +1348,13 @@ $("ws-form").addEventListener("submit", (event) => {
   } catch {
     // The list then lasts until the tab closes.
   }
+  const advanced = $("advanced").checked;
+  try {
+    localStorage.setItem(ADVANCED_KEY, advanced ? "1" : "0");
+  } catch {
+    // The mode then lasts until the tab closes.
+  }
+  setAdvanced(advanced);
   settingsEl.close();
   connect(names);
   render();
@@ -1326,6 +1363,7 @@ $("ws-form").addEventListener("submit", (event) => {
 
 function openSettings() {
   wsEl.value = spaces.map((space) => space.name).join(", ");
+  $("advanced").checked = state.advanced;
   settingsEl.showModal();
 }
 
@@ -1339,6 +1377,7 @@ document.addEventListener("visibilitychange", () => {
 
 setInterval(refresh, REFRESH_MS);
 
+setAdvanced(savedAdvanced());
 connect(savedWorkspaces());
 render();
 if (spaces.length === 0) openSettings();

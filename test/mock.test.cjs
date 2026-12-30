@@ -267,16 +267,22 @@ async function testInbox() {
 
   // Expand: rich text, no markup injection
   await c1.locator(".row-head").click();
-  assert.equal(await c1.locator(".msg").count(), 0, "a click opens the pane and does not expand");
-  await page.keyboard.press("Enter");
-  assert.equal(await c1.locator(".msg").count(), 2);
+  assert.equal(await c1.locator(".msg").count(), 2, "in Basic mode a click expands");
+  assert.equal(await page.locator("#pane").isVisible(), false);
   assert.equal(await c1.locator(".msg-text a").getAttribute("href"), "https://example.com/doc");
   assert.equal(await c1.locator(".msg-text .mention").textContent(), "@Bob");
   assert.equal(await c1.locator(".msg-text script").count(), 0);
   await thread.locator(".row-head").click();
-  await page.keyboard.press("Enter");
   assert.equal(await thread.locator(".msg.root .msg-text").textContent(), "root question");
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "inbox-light.png") });
+
+  // Basic mode has none of the Advanced features or keys
+  for (const selector of ["#compose-open", "#goto-open", "#pane", "a.approve"]) assert.equal(await page.locator(selector).first().isVisible(), false, selector);
+  assert.deepEqual(await page.locator(".keys div:visible dt").allTextContents(), ["j k", "Enter", "o", "O", "e", "1 2", "r"]);
+  for (const key of ["p", "c", "n", "g", "u", "s"]) await page.keyboard.press(key);
+  assert.equal(await page.locator("dialog[open]").count(), 0);
+  assert.equal(await page.locator("#pane").isVisible(), false);
+  assert.ok(!calls.some((c) => ["users.list", "saved.add", "conversations.mark"].includes(c.method)), "Advanced keys do nothing");
 
   // Keyboard: j selects, e marks read
   await page.keyboard.press("j");
@@ -359,10 +365,15 @@ async function testInbox() {
   await page.click("#settings-open");
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "settings-dark.png") });
   await page.fill("#ws", "acme acme-community.slack.com");
+  assert.equal(await page.isChecked("#advanced"), false, "Basic mode is the default");
+  await page.check("#advanced");
   await page.click('#ws-form button[type="submit"]');
   await page.click("#settings-open");
   assert.equal(await page.inputValue("#ws"), "acme, acme-community");
+  assert.equal(await page.isChecked("#advanced"), true);
   await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#goto-open").isVisible(), true, "Advanced mode shows its features");
+  assert.equal(await page.evaluate(() => localStorage.getItem("si.advanced")), "1");
   await page.click('.nav-item[data-view="inbox"]');
   await rowCount(4);
   assert.equal(await page.locator("#notice").isHidden(), true);
@@ -467,6 +478,7 @@ async function testPane() {
   const threadKey = `acme/t:C1:${root}`;
 
   await page.fill("#ws", "acme");
+  await page.check("#advanced");
   await page.press("#ws", "Enter");
   await until(() => document.querySelectorAll("#list .row").length === 3);
   assert.equal(await visible("#pane"), false);
@@ -755,6 +767,7 @@ async function testCompose() {
   const isOpen = () => page.locator("#compose").isVisible();
 
   await page.fill("#ws", "acme, acme-community");
+  await page.check("#advanced");
   await page.press("#ws", "Enter");
   await until(() => document.querySelectorAll("#list .row").length === 4);
   assert.ok(!calls.some((c) => c.method === "users.list"), "the directory loads only when needed");
@@ -1066,6 +1079,7 @@ async function testTriage() {
   const suggested = (n) => until((want) => document.querySelectorAll("#reply-people .option").length === want, n);
 
   await page.fill("#ws", "acme");
+  await page.check("#advanced");
   await page.press("#ws", "Enter");
   await rowCount(3);
   assert.deepEqual(await page.locator(".nav-item kbd").allTextContents(), ["1", "2"]);

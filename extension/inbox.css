@@ -272,6 +272,23 @@ textarea {
   color: var(--error-text);
 }
 
+.settings .check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.settings .check input {
+  width: auto;
+}
+
+/* Basic mode leaves out what Advanced mode adds. */
+body:not(.advanced) .adv,
+body:not(.advanced) .approve {
+  display: none;
+}
+
 .settings-actions {
   display: flex;
   justify-content: flex-end;

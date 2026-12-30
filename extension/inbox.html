@@ -16,8 +16,8 @@
     </header>
     <div class="layout">
       <nav class="side" aria-label="Views">
-        <button id="compose-open" class="btn primary compose-open" type="button" title="New message (n)">New message</button>
-        <button id="goto-open" class="btn goto-open" type="button" title="Go to conversation (g)">Go to<span class="wide-only"> conversation</span></button>
+        <button id="compose-open" class="btn primary compose-open adv" type="button" title="New message (n)">New message</button>
+        <button id="goto-open" class="btn goto-open adv" type="button" title="Go to conversation (g)">Go to<span class="wide-only"> conversation</span></button>
         <button class="nav-item" type="button" data-view="inbox">
           <span><kbd>1</kbd>Inbox</span><span class="n" id="n-inbox"></span>
         </button>
@@ -27,16 +27,16 @@
         <dl class="keys">
           <div><dt>j k</dt><dd>Move</dd></div>
           <div><dt>Enter</dt><dd>Expand</dd></div>
-          <div><dt>p</dt><dd>Open reading pane</dd></div>
-          <div><dt>c</dt><dd>Reply</dd></div>
-          <div><dt>n</dt><dd>New message</dd></div>
-          <div><dt>g</dt><dd>Go to conversation</dd></div>
-          <div><dt>Esc</dt><dd>Close pane</dd></div>
+          <div class="adv"><dt>p</dt><dd>Open reading pane</dd></div>
+          <div class="adv"><dt>c</dt><dd>Reply</dd></div>
+          <div class="adv"><dt>n</dt><dd>New message</dd></div>
+          <div class="adv"><dt>g</dt><dd>Go to conversation</dd></div>
+          <div class="adv"><dt>Esc</dt><dd>Close pane</dd></div>
           <div><dt>o</dt><dd>Open in browser</dd></div>
           <div><dt>O</dt><dd>Open in desktop app</dd></div>
           <div><dt>e</dt><dd>Mark read or complete</dd></div>
-          <div><dt>u</dt><dd>Undo mark read</dd></div>
-          <div><dt>s</dt><dd>Save for later</dd></div>
+          <div class="adv"><dt>u</dt><dd>Undo mark read</dd></div>
+          <div class="adv"><dt>s</dt><dd>Save for later</dd></div>
           <div><dt>1 2</dt><dd>Inbox, Saved</dd></div>
           <div><dt>r</dt><dd>Refresh</dd></div>
         </dl>
@@ -78,6 +78,8 @@
         <label for="ws">Workspaces</label>
         <input id="ws" autocomplete="off" spellcheck="false" placeholder="your-workspace" required />
         <p class="hint">Comma separated. A name means name.slack.com.</p>
+        <label class="check"><input id="advanced" type="checkbox" /> Advanced mode</label>
+        <p class="hint">Adds the reading pane with replies, threads, reactions, and saving, plus New message, Go to conversation, undo, and Approve links for pull requests.</p>
         <div class="settings-actions">
           <button id="settings-cancel" class="btn" type="button">Cancel</button>
           <button class="btn primary" type="submit">Save</button>
